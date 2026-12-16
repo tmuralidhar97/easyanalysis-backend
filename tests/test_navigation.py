@@ -1,0 +1,700 @@
+import asyncio
+import json
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.devices.commands import HomingAxes
+from app.devices.controller import SimulatedExecutor
+from app.devices.racks import RackStore
+from app.devices.status import AXES, Position, now
+from app.main import create_app
+from app.schemas.racks import RackReferences
+
+RACK = "/api/v1/devices/p1/racks/TU"
+POSITION = f"{RACK}/positions/B2"
+MOVE = f"{POSITION}/move-above"
+LOWER = f"{POSITION}/lower"
+RAISE = "/api/v1/devices/p1/raise-to-safe-height"
+REQUEST = {"expected_revision": 2, "operator_confirmed": True}
+REFERENCES = RackReferences(
+    a1=Position(x=20, y=30, z=5),
+    a2=Position(x=25, y=30, z=5),
+    b1=Position(x=20, y=37, z=5),
+)
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    config = Settings(
+        device_mode="live",
+        machine_control_enabled=True,
+        rack_navigation_enabled=True,
+        rack_navigation_safe_z_mm=40,
+        rack_navigation_xy_speed_mm_s=20,
+        rack_navigation_z_speed_mm_s=2,
+        rack_navigation_tolerance_mm=0.1,
+        homing_inhibit_file=tmp_path / "p1-operation",
+        p1_rack_config_file=tmp_path / "racks.json",
+    )
+    RackStore(config.p1_rack_config_file).save_references("TU", REFERENCES)
+    return config
+
+
+class NavigationPrinter:
+    def __init__(self) -> None:
+        self.position = [10.0, 15.0, 12.0]
+        self.axes = "xyz"
+        self.axis_minimum = [0, 0, 0]
+        self.axis_maximum = [100, 100, 100]
+        self.job = "standby"
+        self.scripts: list[str] = []
+        self.events: list[str] = []
+        self.fault: str | None = None
+        self.ready = True
+        self.live_velocity = 0.0
+        self.mesh: object = [[]]
+        self.thermal_adjustment: dict[str, object] | None = {"enabled": None}
+        self.thermal_configured = False
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            assert request.url.path == "/printer/gcode/script"
+            script = json.loads(request.content)["script"]
+            self.scripts.append(script)
+            lines = script.splitlines()
+            assert lines[:3] == ["SAVE_GCODE_STATE NAME=p1_rack_travel", "G91", "M220 S100"]
+            assert lines[-2:] == ["M400", "RESTORE_GCODE_STATE NAME=p1_rack_travel MOVE=0"]
+            self.events.append(lines[3])
+            if self.fault == "lost_ack":
+                raise httpx.ReadTimeout("Lost response", request=request)
+            for word in lines[3].split()[1:]:
+                axis, distance = word[0], float(word[1:])
+                if axis in "XYZ":
+                    self.position["XYZ".index(axis)] += distance
+            if self.fault == "under_clearance":
+                self.position[2] -= 0.05
+            if self.fault == "xy_mismatch" and len(self.scripts) == 2:
+                self.position[0] += 0.2
+            if self.fault == "drift_x":
+                self.position[0] += 0.075
+            return httpx.Response(200, json={"result": "ok"})
+        if request.url.path == "/printer/info":
+            return httpx.Response(
+                200, json={"result": {"state": "ready" if self.ready else "startup"}}
+            )
+        assert request.url.path == "/printer/objects/query"
+        assert request.url.params["gcode_move"] == "position"
+        assert "axis_minimum" in request.url.params["toolhead"]
+        self.events.append("telemetry")
+        x, y, z = self.position
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "eventtime": 1234,
+                    "status": {
+                        "webhooks": {"state": "ready"},
+                        "toolhead": {
+                            "homed_axes": self.axes,
+                            "position": self.position,
+                            "print_time": 10,
+                            "estimated_print_time": 11,
+                            "axis_minimum": self.axis_minimum,
+                            "axis_maximum": self.axis_maximum,
+                        },
+                        "print_stats": {"state": self.job},
+                        "idle_timeout": {"state": "Idle"},
+                        "motion_report": {"live_velocity": self.live_velocity},
+                        "gcode_move": {
+                            "position": self.position,
+                            "gcode_position": [x - 3, y + 5, z - 7],
+                            "homing_origin": [3, -5, 7],
+                            "absolute_coordinates": True,
+                        },
+                        "bed_mesh": {
+                            "profile_name": "",
+                            "mesh_min": [0.0, 0.0],
+                            "mesh_max": [0.0, 0.0],
+                            "probed_matrix": [[]],
+                            "mesh_matrix": self.mesh,
+                            "profiles": {},
+                        },
+                        **(
+                            {"z_thermal_adjust": self.thermal_adjustment}
+                            if self.thermal_adjustment is not None
+                            else {}
+                        ),
+                        "configfile": {
+                            "settings": {
+                                "printer": {"kinematics": "corexy"},
+                                **({"z_thermal_adjust": {}} if self.thermal_configured else {}),
+                            },
+                        },
+                    },
+                }
+            },
+        )
+
+
+@pytest.fixture
+def printer(monkeypatch: pytest.MonkeyPatch) -> NavigationPrinter:
+    mocked = NavigationPrinter()
+    original_client = httpx.AsyncClient
+
+    def mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        return original_client(transport=httpx.MockTransport(mocked.handle), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", mock_client)
+    return mocked
+
+
+def test_live_lifts_then_traverses_with_offsets(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    with TestClient(create_app(settings)) as client:
+        response = client.post(MOVE, json=REQUEST)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["mode"] == "live"
+        assert result["rack_id"] == "TU"
+        assert result["position_id"] == "B2"
+        assert result["revision"] == 2
+        assert result["target"] == result["position"] == {"x": 25, "y": 37, "z": 40}
+        assert result["physically_verified"] is False
+        assert client.get(RACK).json()["physically_verified"] is False
+        assert client.get(POSITION).json()["coordinates"]["z"] == 5
+    assert printer.events == [
+        "telemetry",
+        "G1 Z28.0 F120",
+        "telemetry",
+        "G1 X15.0 Y22.0 F1200",
+        "telemetry",
+    ]
+    assert not settings.homing_inhibit_file.exists()
+
+
+def test_already_above_keeps_current_height(settings: Settings, printer: NavigationPrinter) -> None:
+    printer.position[2] = 50
+    with TestClient(create_app(settings)) as client:
+        response = client.post(MOVE, json=REQUEST)
+        assert response.status_code == 200
+        assert response.json()["position"]["z"] == 50
+    assert printer.events == ["telemetry", "G1 X15.0 Y22.0 F1200", "telemetry"]
+
+
+@pytest.mark.parametrize("mesh", [[], [[]]])
+def test_preview_accepts_inactive_sv08_bed_mesh(
+    settings: Settings, printer: NavigationPrinter, mesh: list[list[float]]
+) -> None:
+    printer.mesh = mesh
+    with TestClient(create_app(settings)) as client:
+        response = client.get(MOVE)
+    assert response.status_code == 200
+    assert response.json()["allowed"] is True
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize("mesh", [[[0.0, 0.0]], [[], [0.0]], [[0.1]]])
+def test_preview_blocks_any_populated_bed_mesh(
+    settings: Settings, printer: NavigationPrinter, mesh: list[list[float]]
+) -> None:
+    printer.mesh = mesh
+    with TestClient(create_app(settings)) as client:
+        response = client.get(MOVE)
+    assert response.status_code == 200
+    assert response.json()["allowed"] is False
+    assert response.json()["reason_code"] == "unsafe_conditions"
+    assert response.json()["reason"] == "Rack navigation is blocked by an active Klipper bed mesh."
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize("mesh", [None, [0.0], [["0.0"]]])
+def test_preview_still_rejects_malformed_mesh(
+    settings: Settings, printer: NavigationPrinter, mesh: object
+) -> None:
+    printer.mesh = mesh
+    with TestClient(create_app(settings)) as client:
+        response = client.get(MOVE)
+    assert response.status_code == 200
+    assert response.json()["allowed"] is False
+    assert response.json()["reason_code"] == "invalid_telemetry"
+    assert response.json()["reason"] == "Moonraker returned invalid P1 rack navigation telemetry."
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize(
+    ("configured", "thermal", "code", "reason"),
+    [
+        (False, {"enabled": None}, None, None),
+        (False, None, None, None),
+        (False, {}, None, None),
+        (True, {"enabled": False}, None, None),
+        (True, {"enabled": True}, "unsafe_conditions", "z_thermal_adjust is enabled"),
+        (False, {"enabled": True}, "unsafe_conditions", "z_thermal_adjust is enabled"),
+        (True, {"enabled": None}, "invalid_telemetry", "z_thermal_adjust is configured"),
+        (True, None, "invalid_telemetry", "z_thermal_adjust is configured"),
+        (True, {}, "invalid_telemetry", "z_thermal_adjust is configured"),
+        (False, {"enabled": "false"}, "invalid_telemetry", "malformed z_thermal_adjust telemetry"),
+    ],
+)
+def test_preview_validates_thermal_adjustment_against_configuration(
+    settings: Settings,
+    printer: NavigationPrinter,
+    configured: bool,
+    thermal: dict[str, object] | None,
+    code: str | None,
+    reason: str | None,
+) -> None:
+    printer.thermal_adjustment = thermal
+    printer.thermal_configured = configured
+    with TestClient(create_app(settings)) as client:
+        response = client.get(MOVE)
+    assert response.status_code == 200
+    preview = response.json()
+    assert preview["allowed"] is (code is None)
+    assert preview["reason_code"] == code
+    if reason is None:
+        assert preview["reason"] is None
+    else:
+        assert reason in preview["reason"]
+    assert preview["target"] == ({"x": 25, "y": 37, "z": 40} if code is None else None)
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize(("start_z", "target_z", "lift"), [(12, 40, True), (50, 50, False)])
+def test_preview_matches_move_without_dispatching(
+    settings: Settings, printer: NavigationPrinter, start_z: int, target_z: int, lift: bool
+) -> None:
+    printer.position[2] = start_z
+    with TestClient(create_app(settings)) as client:
+        response = client.get(MOVE)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        preview = response.json()
+        assert preview == {
+            "rack_id": "TU",
+            "position_id": "B2",
+            "revision": 2,
+            "mode": "live",
+            "allowed": True,
+            "reason": None,
+            "reason_code": None,
+            "safe_z_mm": 40,
+            "current_position": {"x": 10, "y": 15, "z": start_z},
+            "target": {"x": 25, "y": 37, "z": target_z},
+            "lift_required": lift,
+            "physically_verified": False,
+        }
+        assert not printer.scripts
+        assert not settings.homing_inhibit_file.exists()
+
+        moved = client.post(MOVE, json=REQUEST)
+        assert moved.status_code == 200
+        assert moved.json()["target"] == preview["target"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "axes", "code", "safe_z"),
+    [
+        ({"rack_navigation_enabled": False}, "xyz", "machine_control_disabled", 40),
+        ({"rack_navigation_safe_z_mm": None}, "xyz", "machine_control_disabled", None),
+        ({}, "xy", "invalid_machine_state", 40),
+    ],
+)
+def test_preview_reports_blockers(
+    settings: Settings,
+    printer: NavigationPrinter,
+    changes: dict[str, Any],
+    axes: str,
+    code: str,
+    safe_z: int | None,
+) -> None:
+    printer.axes = axes
+    with TestClient(create_app(settings.model_copy(update=changes))) as client:
+        response = client.get(MOVE)
+        assert response.status_code == 200
+        preview = response.json()
+        assert preview["allowed"] is False
+        assert preview["reason_code"] == code
+        assert preview["reason"]
+        assert preview["safe_z_mm"] == safe_z
+        assert preview["current_position"] is preview["target"] is preview["lift_required"] is None
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "setup", "code", "status"),
+    [
+        (MOVE, {"expected_revision": 1}, {}, "rack_revision_conflict", 409),
+        (MOVE, {"operator_confirmed": False}, {}, "unsafe_conditions", 403),
+        (MOVE, {"x": 20}, {}, "invalid_command", 422),
+        (f"{RACK}/positions/Z99/move-above", {}, {}, "invalid_command", 422),
+        (MOVE, {}, {"axes": "xy"}, "invalid_machine_state", 409),
+        (MOVE, {}, {"axis_maximum": [100, 100, 35]}, "unsafe_conditions", 403),
+        (MOVE, {}, {"axis_maximum": [24, 100, 100]}, "unsafe_conditions", 403),
+        (MOVE, {}, {"job": "paused"}, "invalid_machine_state", 409),
+        (MOVE, {}, {"ready": False}, "firmware_not_ready", 503),
+        (MOVE, {}, {"mesh": [[0.1]]}, "unsafe_conditions", 403),
+    ],
+)
+def test_invalid_requests_never_submit_motion(
+    settings: Settings,
+    printer: NavigationPrinter,
+    path: str,
+    body: dict[str, Any],
+    setup: dict[str, Any],
+    code: str,
+    status: int,
+) -> None:
+    for key, value in setup.items():
+        setattr(printer, key, value)
+    with TestClient(create_app(settings)) as client:
+        response = client.post(path, json={**REQUEST, **body})
+        assert response.status_code == status
+        assert response.json()["detail"]["code"] == code
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"rack_navigation_enabled": False},
+        {"rack_navigation_safe_z_mm": None},
+        {"rack_navigation_xy_speed_mm_s": None},
+        {"rack_navigation_tolerance_mm": None},
+        {"machine_control_enabled": False},
+    ],
+)
+def test_navigation_requires_enablement_and_configuration(
+    settings: Settings, printer: NavigationPrinter, changes: dict[str, Any]
+) -> None:
+    with TestClient(create_app(settings.model_copy(update=changes))) as client:
+        assert client.post(MOVE, json=REQUEST).status_code == 403
+    assert printer.events == []
+
+
+def test_navigation_rejects_stale_telemetry(
+    settings: Settings, printer: NavigationPrinter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.devices.moonraker.now", lambda: now() - timedelta(minutes=1))
+    with TestClient(create_app(settings)) as client:
+        response = client.post(MOVE, json=REQUEST)
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "stale_telemetry"
+    assert not printer.scripts
+
+
+def test_live_navigation_rejects_simulated_references(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    simulated = RackStore(settings.p1_rack_config_file, mode="simulation")
+    rack = simulated.save_references("TU", REFERENCES)
+    with TestClient(create_app(settings)) as client:
+        response = client.post(MOVE, json={**REQUEST, "expected_revision": rack.revision})
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "rack_not_taught"
+    assert printer.events == []
+
+
+@pytest.mark.parametrize(
+    ("fault", "commands"), [("lost_ack", 1), ("under_clearance", 1), ("xy_mismatch", 2)]
+)
+def test_fault_stops_sequence_and_keeps_inhibit(
+    settings: Settings, printer: NavigationPrinter, fault: str, commands: int
+) -> None:
+    printer.fault = fault
+    with TestClient(create_app(settings)) as client:
+        response = client.post(MOVE, json=REQUEST)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "unknown_operation_outcome"
+        assert settings.homing_inhibit_file.exists()
+    with TestClient(create_app(settings)) as client:
+        assert client.post(MOVE, json=REQUEST).status_code == 409
+    assert len(printer.scripts) == commands
+
+
+def test_simulation_and_operation_conflict(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    simulation = settings.model_copy(
+        update={"device_mode": "simulation", "simulation_commands_enabled": True}
+    )
+    app = create_app(simulation)
+    with TestClient(app) as client:
+        app.state.device.apply_simulated_operation(
+            position=Position(x=10, y=15, z=12), homed_axes=AXES
+        )
+        response = client.post(MOVE, json=REQUEST)
+        assert response.status_code == 200
+        assert response.json()["mode"] == "simulation"
+        assert response.json()["position"] == {"x": 25, "y": 37, "z": 40}
+
+    async def hold_homing(executor: SimulatedExecutor, axes: HomingAxes) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(SimulatedExecutor, "home", hold_homing)
+    with TestClient(create_app(simulation)) as client:
+        assert client.post("/api/v1/devices/p1/home", json={"axes": "all"}).status_code == 202
+        preview = client.get(MOVE)
+        assert preview.status_code == 200
+        assert preview.json()["reason_code"] == "concurrent_operation"
+        assert preview.json()["target"] is None
+        response = client.post(MOVE, json=REQUEST)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "concurrent_operation"
+        for path, body in ((LOWER, REQUEST), (RAISE, {"operator_confirmed": True})):
+            response = client.post(path, json=body)
+            assert response.status_code == 409
+            assert response.json()["detail"]["code"] == "concurrent_operation"
+
+
+def test_lower_and_raise_are_z_only(settings: Settings, printer: NavigationPrinter) -> None:
+    printer.position = [25.05, 37, 40]
+    with TestClient(create_app(settings)) as client:
+        response = client.post(LOWER, json=REQUEST)
+        assert response.status_code == 200
+        lowered = response.json()
+        assert lowered["position"] == lowered["target"] == {"x": 25.05, "y": 37, "z": 5}
+        assert (lowered["rack_id"], lowered["position_id"], lowered["revision"]) == ("TU", "B2", 2)
+        assert lowered["moved"] is True
+        assert lowered["physically_verified"] is False
+
+        response = client.post(RAISE, json={"operator_confirmed": True})
+        assert response.status_code == 200
+        raised = response.json()
+        assert raised["position"] == raised["target"] == {"x": 25.05, "y": 37, "z": 40}
+        assert raised["moved"] is True
+        assert raised["physically_verified"] is False
+        assert client.get(POSITION).json()["physically_verified"] is False
+        assert not settings.homing_inhibit_file.exists()
+    assert printer.events == [
+        "telemetry",
+        "G1 Z-35.0 F120",
+        "telemetry",
+        "telemetry",
+        "G1 Z35.0 F120",
+        "telemetry",
+    ]
+
+
+@pytest.mark.parametrize("start_z", [40, 55])
+def test_raise_leaves_toolhead_at_or_above_safe_height(
+    settings: Settings, printer: NavigationPrinter, start_z: int
+) -> None:
+    printer.position[2] = start_z
+    with TestClient(create_app(settings)) as client:
+        response = client.post(RAISE, json={"operator_confirmed": True})
+        assert response.status_code == 200
+        assert response.json()["position"]["z"] == start_z
+        assert response.json()["moved"] is False
+        assert not settings.homing_inhibit_file.exists()
+    assert printer.events == ["telemetry"]
+
+
+@pytest.mark.parametrize(
+    ("body", "setup", "code", "status"),
+    [
+        ({"operator_confirmed": False}, {}, "unsafe_conditions", 403),
+        ({"expected_revision": 1}, {}, "rack_revision_conflict", 409),
+        ({"z": 10}, {}, "invalid_command", 422),
+        ({}, {"position": [25.2, 37, 40]}, "unsafe_conditions", 403),
+        ({}, {"position": [25, 37, 39.95]}, "unsafe_conditions", 403),
+        ({}, {"axis_minimum": [0, 0, 6]}, "unsafe_conditions", 403),
+        ({}, {"axes": "xy"}, "invalid_machine_state", 409),
+        ({}, {"job": "paused"}, "invalid_machine_state", 409),
+    ],
+)
+def test_lower_rejects_unsafe_requests_before_command(
+    settings: Settings,
+    printer: NavigationPrinter,
+    body: dict[str, Any],
+    setup: dict[str, Any],
+    code: str,
+    status: int,
+) -> None:
+    printer.position = [25, 37, 40]
+    for key, value in setup.items():
+        setattr(printer, key, value)
+    with TestClient(create_app(settings)) as client:
+        response = client.post(LOWER, json={**REQUEST, **body})
+        assert response.status_code == status
+        assert response.json()["detail"]["code"] == code
+    assert not printer.scripts
+
+
+def test_raise_rejects_unconfirmed_path_and_out_of_bounds_height(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.axis_maximum[2] = 35
+    with TestClient(create_app(settings)) as client:
+        for confirmed in (False, True):
+            response = client.post(RAISE, json={"operator_confirmed": confirmed})
+            assert response.status_code == 403
+            assert response.json()["detail"]["code"] == "unsafe_conditions"
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "start_z", "fault"),
+    [(LOWER, REQUEST, 40, "drift_x"), (RAISE, {"operator_confirmed": True}, 12, "under_clearance")],
+)
+def test_vertical_completion_requires_rack_xy_or_minimum_clearance(
+    settings: Settings,
+    printer: NavigationPrinter,
+    path: str,
+    body: dict[str, Any],
+    start_z: int,
+    fault: str,
+) -> None:
+    printer.position = [25.05, 37, start_z]
+    printer.fault = fault
+    with TestClient(create_app(settings)) as client:
+        response = client.post(path, json=body)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "unknown_operation_outcome"
+        assert settings.homing_inhibit_file.exists()
+        assert client.post(RAISE, json={"operator_confirmed": True}).status_code == 409
+    assert len(printer.scripts) == 1
+
+
+def test_vertical_travel_in_simulation(settings: Settings) -> None:
+    simulation = settings.model_copy(
+        update={"device_mode": "simulation", "simulation_commands_enabled": True}
+    )
+    app = create_app(simulation)
+    with TestClient(app) as client:
+        app.state.device.apply_simulated_operation(
+            position=Position(x=25, y=37, z=40), homed_axes=AXES
+        )
+        lowered = client.post(LOWER, json=REQUEST)
+        assert lowered.status_code == 200
+        assert lowered.json()["mode"] == "simulation"
+        assert lowered.json()["position"] == {"x": 25, "y": 37, "z": 5}
+        raised = client.post(RAISE, json={"operator_confirmed": True})
+        assert raised.status_code == 200
+        assert raised.json()["mode"] == "simulation"
+        assert raised.json()["position"] == {"x": 25, "y": 37, "z": 40}
+
+
+def test_vertical_previews_report_eligible_moves_and_no_op(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.position = [25, 37, 45]
+    with TestClient(create_app(settings)) as client:
+        lower = client.get(LOWER)
+        assert lower.status_code == 200
+        assert lower.headers["cache-control"] == "no-store"
+        assert lower.json()["allowed"] is True
+        assert lower.json()["revision"] == 2
+        assert lower.json()["target"] == {"x": 25, "y": 37, "z": 5}
+        assert lower.json()["movement_required"] is True
+        raise_preview = client.get(RAISE).json()
+        assert raise_preview["allowed"] is True
+        assert raise_preview["movement_required"] is False
+        assert raise_preview["target"] == {"x": 25, "y": 37, "z": 45}
+
+        printer.position = [25, 37, 5]
+        lower = client.get(LOWER).json()
+        assert lower["allowed"] is False
+        assert lower["reason_code"] == "unsafe_conditions"
+        assert lower["target"] is None
+        assert client.get(RAISE).json()["target"] == {"x": 25, "y": 37, "z": 40}
+    assert not settings.homing_inhibit_file.exists()
+    assert not printer.scripts
+
+
+def test_single_action_moves_to_first_tip_then_uses_local_clearance(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.live_velocity = -4.440892098500626e-16
+    first = f"{RACK}/positions/A1/move-to"
+    next_tip = f"{RACK}/positions/A5/move-to"
+    with TestClient(create_app(settings)) as client:
+        preview = client.get(first).json()
+        assert preview["allowed"] is True
+        assert preview["travel_z_mm"] == 40
+        assert preview["target"] == {"x": 20, "y": 30, "z": 5}
+        assert not printer.scripts
+        response = client.post(first, json=REQUEST)
+        assert response.status_code == 200
+        assert response.json()["position"] == preview["target"]
+        assert response.json()["physically_verified"] is False
+
+        printer.events.clear()
+        preview = client.get(next_tip, params={"from_position_id": "A1"}).json()
+        assert preview["allowed"] is True
+        assert preview["travel_z_mm"] == 15
+        assert preview["target"] == {"x": 40, "y": 30, "z": 5}
+        assert printer.events == ["telemetry"]
+        response = client.post(next_tip, json={**REQUEST, "from_position_id": "A1"})
+        assert response.status_code == 200
+        assert response.json()["position"] == preview["target"]
+        assert [event for event in printer.events if event != "telemetry"] == [
+            "G1 Z10.0 F120",
+            "G1 X20.0 F1200",
+            "G1 Z-10.0 F120",
+        ]
+    assert not settings.homing_inhibit_file.exists()
+
+
+def test_motion_velocity_still_blocks_navigation(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.live_velocity = 0.000001
+    with TestClient(create_app(settings)) as client:
+        preview = client.get(MOVE).json()
+        assert preview["allowed"] is False
+        assert preview["reason_code"] == "invalid_machine_state"
+        assert client.post(MOVE, json=REQUEST).status_code == 409
+    assert not printer.scripts
+
+
+def test_single_action_rejects_assumed_source_and_stops_after_failed_lift(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    path = f"{RACK}/positions/A5/move-to"
+    payload = {**REQUEST, "from_position_id": "A1"}
+    with TestClient(create_app(settings)) as client:
+        preview = client.get(path, params={"from_position_id": "A1"}).json()
+        assert preview["allowed"] is False
+        assert preview["target"] is None
+        assert client.post(path, json=payload).status_code == 403
+        assert not printer.scripts
+
+        printer.position = [20, 30, 5]
+        printer.fault = "under_clearance"
+        response = client.post(path, json=payload)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "unknown_operation_outcome"
+        assert len(printer.scripts) == 1
+        assert settings.homing_inhibit_file.exists()
+
+
+def test_local_clearance_uses_higher_destination_on_sloped_rack_in_simulation(
+    settings: Settings,
+) -> None:
+    simulation = settings.model_copy(
+        update={"device_mode": "simulation", "simulation_commands_enabled": True}
+    )
+    store = RackStore(simulation.p1_rack_config_file, mode="simulation")
+    sloped = REFERENCES.model_copy(update={"a2": Position(x=25, y=30, z=6)})
+    rack = store.save_references("TU", sloped)
+    path = f"{RACK}/positions/A5/move-to"
+    app = create_app(simulation)
+    with TestClient(app) as client:
+        app.state.device.apply_simulated_operation(position=sloped.a1, homed_axes=AXES)
+        preview = client.get(path, params={"from_position_id": "A1"}).json()
+        assert preview["allowed"] is True
+        assert preview["travel_z_mm"] == 19
+        response = client.post(
+            path,
+            json={**REQUEST, "from_position_id": "A1", "expected_revision": rack.revision},
+        )
+        assert response.status_code == 200
+        assert response.json()["position"] == {"x": 40, "y": 30, "z": 9}

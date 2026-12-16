@@ -1,0 +1,2739 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "EasyAnalysis API",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/health": {
+      "get": {
+        "summary": "Health",
+        "operationId": "health_api_v1_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Health Api V1 Health Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/status": {
+      "get": {
+        "summary": "Status",
+        "operationId": "status_api_v1_devices_p1_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/home": {
+      "post": {
+        "summary": "Home",
+        "operationId": "home_api_v1_devices_p1_home_post",
+        "parameters": [
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HomeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HomingAccepted"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/operations/{operation_id}": {
+      "get": {
+        "summary": "Operation",
+        "operationId": "operation_api_v1_devices_p1_operations__operation_id__get",
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Operation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HomingOperation"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/control-status": {
+      "get": {
+        "summary": "Control Status",
+        "operationId": "control_status_api_v1_devices_p1_control_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/jog-status": {
+      "get": {
+        "summary": "Jog Status",
+        "operationId": "jog_status_api_v1_devices_p1_jog_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JogAvailability"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/jog": {
+      "post": {
+        "summary": "Jog",
+        "operationId": "jog_api_v1_devices_p1_jog_post",
+        "parameters": [
+          {
+            "name": "idempotency-key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JogRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JogResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/toolhead-position": {
+      "get": {
+        "summary": "Capture Toolhead",
+        "operationId": "capture_toolhead_api_v1_devices_p1_toolhead_position_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackToolheadCapture"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks": {
+      "get": {
+        "summary": "List Racks",
+        "operationId": "list_racks_api_v1_devices_p1_racks_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RackConfiguration"
+                  },
+                  "type": "array",
+                  "title": "Response List Racks Api V1 Devices P1 Racks Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}": {
+      "get": {
+        "summary": "Get Rack",
+        "operationId": "get_rack_api_v1_devices_p1_racks__rack_id__get",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackConfiguration"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Update Rack",
+        "operationId": "update_rack_api_v1_devices_p1_racks__rack_id__put",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RackSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackConfiguration"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}/references": {
+      "put": {
+        "summary": "Save Rack References",
+        "operationId": "save_rack_references_api_v1_devices_p1_racks__rack_id__references_put",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RackReferenceSubmission"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackConfiguration"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}/positions": {
+      "get": {
+        "summary": "List Rack Positions",
+        "operationId": "list_rack_positions_api_v1_devices_p1_racks__rack_id__positions_get",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RackPosition"
+                  },
+                  "title": "Response List Rack Positions Api V1 Devices P1 Racks  Rack Id  Positions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}/positions/{position_id}": {
+      "get": {
+        "summary": "Get Rack Position",
+        "operationId": "get_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__get",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackPosition"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}/positions/{position_id}/move-above": {
+      "get": {
+        "summary": "Preview Move Above Rack Position",
+        "operationId": "preview_move_above_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__move_above_get",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveAbovePreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      },
+      "post": {
+        "summary": "Move Above Rack Position",
+        "operationId": "move_above_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__move_above_post",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveAboveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveAboveResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}/positions/{position_id}/lower": {
+      "get": {
+        "summary": "Preview Lower To Rack Position",
+        "operationId": "preview_lower_to_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__lower_get",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LowerToPositionPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      },
+      "post": {
+        "summary": "Lower To Rack Position",
+        "operationId": "lower_to_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__lower_post",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LowerToPositionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LowerToPositionResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/raise-to-safe-height": {
+      "get": {
+        "summary": "Preview Raise To Safe Height",
+        "operationId": "preview_raise_to_safe_height_api_v1_devices_p1_raise_to_safe_height_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerticalMovePreview"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Raise To Safe Height",
+        "operationId": "raise_to_safe_height_api_v1_devices_p1_raise_to_safe_height_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RaiseToSafeHeightRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerticalMoveResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/p1/racks/{rack_id}/positions/{position_id}/move-to": {
+      "get": {
+        "summary": "Preview Move To Rack Position",
+        "operationId": "preview_move_to_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__move_to_get",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          },
+          {
+            "name": "from_position_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From Position Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveToPositionPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      },
+      "post": {
+        "summary": "Move To Rack Position",
+        "operationId": "move_to_rack_position_api_v1_devices_p1_racks__rack_id__positions__position_id__move_to_post",
+        "parameters": [
+          {
+            "name": "rack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rack Id"
+            }
+          },
+          {
+            "name": "position_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Position Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveToPositionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveToPositionResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ControlErrorCode": {
+        "type": "string",
+        "enum": [
+          "device_disconnected",
+          "firmware_not_ready",
+          "stale_telemetry",
+          "invalid_telemetry",
+          "machine_control_disabled",
+          "invalid_machine_state",
+          "invalid_command",
+          "concurrent_operation",
+          "unvalidated_hardware",
+          "unsafe_conditions",
+          "unknown_operation_outcome",
+          "homing_failed",
+          "homing_timeout",
+          "moonraker_communication_failure",
+          "operation_not_found",
+          "idempotency_conflict",
+          "homing_inhibit_unavailable",
+          "rack_not_found",
+          "rack_not_taught",
+          "rack_revision_conflict",
+          "rack_storage_unavailable"
+        ],
+        "title": "ControlErrorCode"
+      },
+      "ControlErrorResponse": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "ControlErrorResponse"
+      },
+      "ControlStatus": {
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "const": "p1",
+            "title": "Device Id",
+            "default": "p1"
+          },
+          "machine_control_enabled": {
+            "type": "boolean",
+            "title": "Machine Control Enabled"
+          },
+          "operator_confirmation_required": {
+            "type": "boolean",
+            "title": "Operator Confirmation Required"
+          },
+          "operation_in_progress": {
+            "type": "boolean",
+            "title": "Operation In Progress"
+          },
+          "homing": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/HomingAvailability"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/HomingAxes"
+            },
+            "type": "object",
+            "title": "Homing"
+          }
+        },
+        "type": "object",
+        "required": [
+          "machine_control_enabled",
+          "operator_confirmation_required",
+          "operation_in_progress",
+          "homing"
+        ],
+        "title": "ControlStatus"
+      },
+      "DeviceStatus": {
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "const": "p1",
+            "title": "Device Id",
+            "default": "p1"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "simulation",
+              "live"
+            ],
+            "title": "Mode"
+          },
+          "connected": {
+            "type": "boolean",
+            "title": "Connected"
+          },
+          "firmware_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Firmware State"
+          },
+          "homed_axes": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "x",
+                "y",
+                "z"
+              ]
+            },
+            "type": "array",
+            "title": "Homed Axes"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "job_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job State"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Observed At"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "motion_enabled": {
+            "type": "boolean",
+            "const": false,
+            "title": "Motion Enabled",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "connected",
+          "observed_at",
+          "detail"
+        ],
+        "title": "DeviceStatus"
+      },
+      "ErrorDetail": {
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ControlErrorCode"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ErrorDetail"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HomeRequest": {
+        "properties": {
+          "axes": {
+            "$ref": "#/components/schemas/HomingAxes"
+          },
+          "operator_confirmed": {
+            "type": "boolean",
+            "title": "Operator Confirmed",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "axes"
+        ],
+        "title": "HomeRequest"
+      },
+      "HomingAccepted": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Operation Id"
+          },
+          "device_id": {
+            "type": "string",
+            "const": "p1",
+            "title": "Device Id",
+            "default": "p1"
+          },
+          "axes": {
+            "$ref": "#/components/schemas/HomingAxes"
+          },
+          "status": {
+            "type": "string",
+            "const": "accepted",
+            "title": "Status",
+            "default": "accepted"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": "Homing request accepted"
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "axes"
+        ],
+        "title": "HomingAccepted"
+      },
+      "HomingAvailability": {
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "title": "Allowed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "allowed"
+        ],
+        "title": "HomingAvailability"
+      },
+      "HomingAxes": {
+        "type": "string",
+        "enum": [
+          "all",
+          "x",
+          "y",
+          "z"
+        ],
+        "title": "HomingAxes"
+      },
+      "HomingOperation": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Operation Id"
+          },
+          "device_id": {
+            "type": "string",
+            "const": "p1",
+            "title": "Device Id",
+            "default": "p1"
+          },
+          "axes": {
+            "$ref": "#/components/schemas/HomingAxes"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OperationStatus"
+          },
+          "accepted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Accepted At"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ControlErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "operation_id",
+          "axes",
+          "status",
+          "accepted_at",
+          "message"
+        ],
+        "title": "HomingOperation"
+      },
+      "JogAvailability": {
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "title": "Allowed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "operator_confirmation_required": {
+            "type": "boolean",
+            "title": "Operator Confirmation Required"
+          }
+        },
+        "type": "object",
+        "required": [
+          "allowed",
+          "operator_confirmation_required"
+        ],
+        "title": "JogAvailability"
+      },
+      "JogRequest": {
+        "properties": {
+          "axis": {
+            "type": "string",
+            "enum": [
+              "x",
+              "y",
+              "z"
+            ],
+            "title": "Axis"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "negative",
+              "positive"
+            ],
+            "title": "Direction"
+          },
+          "step_mm": {
+            "type": "number",
+            "enum": [
+              0.1,
+              1,
+              10
+            ],
+            "title": "Step Mm"
+          },
+          "operator_confirmed": {
+            "type": "boolean",
+            "title": "Operator Confirmed",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "axis",
+          "direction",
+          "step_mm"
+        ],
+        "title": "JogRequest"
+      },
+      "JogResult": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "simulation",
+              "live"
+            ],
+            "title": "Mode"
+          },
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "position"
+        ],
+        "title": "JogResult"
+      },
+      "LowerToPositionPreview": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "allowed": {
+            "type": "boolean",
+            "title": "Allowed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ControlErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "safe_z_mm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Safe Z Mm"
+          },
+          "current_position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movement_required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Movement Required"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          },
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "allowed",
+          "reason",
+          "reason_code",
+          "safe_z_mm",
+          "current_position",
+          "target",
+          "movement_required",
+          "rack_id",
+          "position_id",
+          "revision"
+        ],
+        "title": "LowerToPositionPreview"
+      },
+      "LowerToPositionRequest": {
+        "properties": {
+          "operator_confirmed": {
+            "type": "boolean",
+            "title": "Operator Confirmed"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Expected Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "operator_confirmed",
+          "expected_revision"
+        ],
+        "title": "LowerToPositionRequest"
+      },
+      "LowerToPositionResult": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "moved": {
+            "type": "boolean",
+            "title": "Moved"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Completed At"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          },
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "target",
+          "position",
+          "moved",
+          "completed_at",
+          "rack_id",
+          "position_id",
+          "revision"
+        ],
+        "title": "LowerToPositionResult"
+      },
+      "MoveAbovePreview": {
+        "properties": {
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "allowed": {
+            "type": "boolean",
+            "title": "Allowed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ControlErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "safe_z_mm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Safe Z Mm"
+          },
+          "current_position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lift_required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lift Required"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "rack_id",
+          "position_id",
+          "revision",
+          "mode",
+          "allowed",
+          "reason",
+          "reason_code",
+          "safe_z_mm",
+          "current_position",
+          "target",
+          "lift_required"
+        ],
+        "title": "MoveAbovePreview"
+      },
+      "MoveAboveRequest": {
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Expected Revision"
+          },
+          "operator_confirmed": {
+            "type": "boolean",
+            "title": "Operator Confirmed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected_revision",
+          "operator_confirmed"
+        ],
+        "title": "MoveAboveRequest"
+      },
+      "MoveAboveResult": {
+        "properties": {
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Completed At"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "rack_id",
+          "position_id",
+          "revision",
+          "mode",
+          "target",
+          "position",
+          "completed_at"
+        ],
+        "title": "MoveAboveResult"
+      },
+      "MoveToPositionPreview": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "allowed": {
+            "type": "boolean",
+            "title": "Allowed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ControlErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "safe_z_mm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Safe Z Mm"
+          },
+          "current_position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movement_required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Movement Required"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          },
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "travel_z_mm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Travel Z Mm"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "allowed",
+          "reason",
+          "reason_code",
+          "safe_z_mm",
+          "current_position",
+          "target",
+          "movement_required",
+          "rack_id",
+          "position_id",
+          "revision",
+          "travel_z_mm"
+        ],
+        "title": "MoveToPositionPreview"
+      },
+      "MoveToPositionRequest": {
+        "properties": {
+          "operator_confirmed": {
+            "type": "boolean",
+            "title": "Operator Confirmed"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Expected Revision"
+          },
+          "from_position_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Position Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "operator_confirmed",
+          "expected_revision"
+        ],
+        "title": "MoveToPositionRequest"
+      },
+      "MoveToPositionResult": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "moved": {
+            "type": "boolean",
+            "title": "Moved"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Completed At"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          },
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "travel_z_mm": {
+            "type": "number",
+            "title": "Travel Z Mm"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "target",
+          "position",
+          "moved",
+          "completed_at",
+          "rack_id",
+          "position_id",
+          "revision",
+          "travel_z_mm"
+        ],
+        "title": "MoveToPositionResult"
+      },
+      "OperationStatus": {
+        "type": "string",
+        "enum": [
+          "accepted",
+          "running",
+          "completed",
+          "failed",
+          "unknown"
+        ],
+        "title": "OperationStatus"
+      },
+      "Position": {
+        "properties": {
+          "x": {
+            "type": "number",
+            "title": "X"
+          },
+          "y": {
+            "type": "number",
+            "title": "Y"
+          },
+          "z": {
+            "type": "number",
+            "title": "Z"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "x",
+          "y",
+          "z"
+        ],
+        "title": "Position"
+      },
+      "RackConfiguration": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "rack_type": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Rack Type"
+          },
+          "rows": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Rows"
+          },
+          "columns": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Columns"
+          },
+          "rack_id": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Rack Id"
+          },
+          "references": {
+            "$ref": "#/components/schemas/RackReferences"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision",
+            "default": 1
+          },
+          "taught": {
+            "type": "boolean",
+            "title": "Taught",
+            "default": false
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "title": "Physically Verified",
+            "default": false
+          },
+          "reference_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "live",
+                  "simulation"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference Mode"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "rack_type",
+          "rows",
+          "columns",
+          "rack_id"
+        ],
+        "title": "RackConfiguration"
+      },
+      "RackPosition": {
+        "properties": {
+          "rack_id": {
+            "type": "string",
+            "title": "Rack Id"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "position_id": {
+            "type": "string",
+            "title": "Position Id"
+          },
+          "coordinates": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "rack_id",
+          "revision",
+          "position_id",
+          "coordinates"
+        ],
+        "title": "RackPosition"
+      },
+      "RackReferenceSubmission": {
+        "properties": {
+          "a1": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "$ref": "#/components/schemas/RackToolheadCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A1"
+          },
+          "a2": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "$ref": "#/components/schemas/RackToolheadCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A2"
+          },
+          "b1": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "$ref": "#/components/schemas/RackToolheadCapture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B1"
+          },
+          "manual_machine_coordinates": {
+            "type": "boolean",
+            "title": "Manual Machine Coordinates",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "RackReferenceSubmission"
+      },
+      "RackReferences": {
+        "properties": {
+          "a1": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "a2": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "b1": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "RackReferences"
+      },
+      "RackSettings": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "rack_type": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Rack Type"
+          },
+          "rows": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Rows"
+          },
+          "columns": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Columns"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "rack_type",
+          "rows",
+          "columns"
+        ],
+        "title": "RackSettings"
+      },
+      "RackToolheadCapture": {
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "const": "p1",
+            "title": "Device Id",
+            "default": "p1"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "coordinate_frame": {
+            "type": "string",
+            "enum": [
+              "klipper_machine",
+              "simulated_machine"
+            ],
+            "title": "Coordinate Frame"
+          },
+          "coordinates": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "homed_axes": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "x",
+                "y",
+                "z"
+              ]
+            },
+            "type": "array",
+            "title": "Homed Axes"
+          },
+          "captured_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Captured At"
+          },
+          "firmware_state": {
+            "type": "string",
+            "const": "ready",
+            "title": "Firmware State",
+            "default": "ready"
+          },
+          "stationary": {
+            "type": "boolean",
+            "const": true,
+            "title": "Stationary",
+            "default": true
+          },
+          "job_state": {
+            "type": "string",
+            "title": "Job State"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode",
+          "coordinate_frame",
+          "coordinates",
+          "homed_axes",
+          "captured_at",
+          "job_state"
+        ],
+        "title": "RackToolheadCapture"
+      },
+      "RaiseToSafeHeightRequest": {
+        "properties": {
+          "operator_confirmed": {
+            "type": "boolean",
+            "title": "Operator Confirmed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "operator_confirmed"
+        ],
+        "title": "RaiseToSafeHeightRequest"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "VerticalMovePreview": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "allowed": {
+            "type": "boolean",
+            "title": "Allowed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "reason_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ControlErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "safe_z_mm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Safe Z Mm"
+          },
+          "current_position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movement_required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Movement Required"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "allowed",
+          "reason",
+          "reason_code",
+          "safe_z_mm",
+          "current_position",
+          "target",
+          "movement_required"
+        ],
+        "title": "VerticalMovePreview"
+      },
+      "VerticalMoveResult": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "title": "Mode"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "moved": {
+            "type": "boolean",
+            "title": "Moved"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Completed At"
+          },
+          "physically_verified": {
+            "type": "boolean",
+            "const": false,
+            "title": "Physically Verified",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "target",
+          "position",
+          "moved",
+          "completed_at"
+        ],
+        "title": "VerticalMoveResult"
+      }
+    }
+  }
+}

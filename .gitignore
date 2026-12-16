@@ -1,0 +1,13 @@
+.venv/
+.env
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+.p1-homing-unresolved
+/.p1-homing-unresolved.reconciled-*
+.p1-racks.json
