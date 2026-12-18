@@ -11,3 +11,10 @@ build/
 .p1-homing-unresolved
 /.p1-homing-unresolved.reconciled-*
 .p1-racks.json
+/.p1-racks.json.bak
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*

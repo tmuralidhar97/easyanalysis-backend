@@ -14,6 +14,8 @@ from app.devices.moonraker import MoonrakerDevice
 from app.devices.status import DeviceStatus
 from app.main import create_app
 
+pytestmark = pytest.mark.usefixtures("rack_database")
+
 
 def test_simulation_telemetry_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
     def unexpected_client(**kwargs: Any) -> None:

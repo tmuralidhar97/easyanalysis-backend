@@ -58,6 +58,9 @@ class MoonrakerDevice:
             raise ControlError(ControlErrorCode.INVALID_COMMAND, "Invalid homing axes.")
         await self._submit_script(_HOME_SCRIPTS[axes], timeout=timeout, operation="homing")
 
+    async def eject_pipette(self) -> None:
+        await self._submit_script("EJECT_PIPETTE\nM400", timeout=30, operation="pipette ejection")
+
     async def jog(self, axis: Axis, distance: float, speed: float) -> None:
         if (
             axis not in AXES

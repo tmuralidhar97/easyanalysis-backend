@@ -21,6 +21,8 @@ from app.devices.moonraker import MoonrakerDevice
 from app.devices.status import DeviceStatus, SimulatedDevice, now
 from app.main import create_app
 
+pytestmark = pytest.mark.usefixtures("rack_database")
+
 BASE = "/api/v1/devices/p1"
 
 

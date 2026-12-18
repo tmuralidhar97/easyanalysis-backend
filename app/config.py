@@ -21,15 +21,28 @@ class Settings(BaseSettings):
     rack_navigation_xy_speed_mm_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     rack_navigation_z_speed_mm_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     rack_navigation_tolerance_mm: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    p1_tip_transfer_enabled: bool = False
+    p1_tip_return_z_offset_mm: float = Field(default=0, allow_inf_nan=False)
+    p1_sample_working_height_verified_revision: int | None = Field(default=None, ge=1)
+    p1_cuvette_working_height_verified_revision: int | None = Field(default=None, ge=1)
+    p1_simulated_working_tip_attached: bool = False
     homing_manual_safety_check: bool = False
     homing_validated_axes: str = ""
     homing_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     homing_inhibit_file: Path = Path(".p1-homing-unresolved")
-    p1_rack_config_file: Path = Path(".p1-racks.json")
+    database_url: str = "sqlite:///./data/easyanalysis.db"
     telemetry_max_age_seconds: float = Field(default=3, gt=0, le=30)
     moonraker_url: HttpUrl = HttpUrl("http://127.0.0.1:7125")
     moonraker_timeout: float = Field(default=3, gt=0, le=30)
     moonraker_api_key: SecretStr = SecretStr("")
+
+    @field_validator("database_url")
+    @classmethod
+    def normalize_database_url(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("DATABASE_URL must be a local SQLite URL.")
+        return value
 
     @field_validator("homing_validated_axes")
     @classmethod

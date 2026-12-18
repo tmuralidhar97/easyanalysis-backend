@@ -1,20 +1,24 @@
 import asyncio
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
 from app.devices.commands import HomingAxes
 from app.devices.controller import SimulatedExecutor
 from app.devices.errors import ControlError
-from app.devices.racks import RackPositionCalculator, RackStore, default_racks
+from app.devices.racks import RackPositionCalculator, default_racks
 from app.devices.status import Position
 from app.main import create_app
-from app.schemas.racks import RackReferences, RackSettings
+from app.rack_database import RackRow, create_rack_store
+from app.schemas.racks import RackReferences
+
+pytestmark = pytest.mark.usefixtures("rack_database")
 
 BASE = "/api/v1/devices/p1/racks"
 REFERENCES = RackReferences(
@@ -25,8 +29,8 @@ REFERENCES = RackReferences(
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
-    return Settings(device_mode="simulation", p1_rack_config_file=tmp_path / "racks.json")
+def settings() -> Settings:
+    return Settings(device_mode="simulation")
 
 
 @pytest.fixture
@@ -159,7 +163,9 @@ def test_narrow_racks(
     assert positions[-1] == result
 
 
-def test_revision_invalidation_and_persistence(settings: Settings) -> None:
+def test_revision_invalidation_and_persistence(
+    settings: Settings, rack_database: sessionmaker[Session]
+) -> None:
     body = {"name": "Tip rack", "rack_type": "pipette_tip", "rows": 4, "columns": 6}
     with TestClient(create_app(settings)) as client:
         taught = client.put(f"{BASE}/TU/references", json=REFERENCES.model_dump()).json()
@@ -172,14 +178,11 @@ def test_revision_invalidation_and_persistence(settings: Settings) -> None:
         assert len(positions) == 24
         assert positions[-1]["position_id"] == "D6"
         assert all(position["physically_verified"] is False for position in positions)
-        # A future verification workflow can populate this field in storage.
-    racks = RackStore(settings.p1_rack_config_file, mode="simulation").list()
-    verified = [
-        rack.model_copy(update={"physically_verified": True}) if rack.rack_id == "TU" else rack
-        for rack in racks
-    ]
-    saved = "[" + ",".join(rack.model_dump_json() for rack in verified) + "]"
-    settings.p1_rack_config_file.write_text(saved, encoding="utf-8")
+    # A future verification workflow can populate this field in storage.
+    with rack_database.begin() as session:
+        row = session.get(RackRow, "TU")
+        assert row is not None
+        row.physically_verified = True
 
     with TestClient(create_app(settings)) as restarted:
         rack = restarted.get(f"{BASE}/TU").json()
@@ -200,13 +203,13 @@ def test_revision_invalidation_and_persistence(settings: Settings) -> None:
         assert corner["coordinates"] == {"x": 9, "y": 52, "z": 31}
 
 
-def test_changed_references_reset_verification(tmp_path: Path) -> None:
-    rack = default_racks()[0].model_copy(
-        update={"references": REFERENCES, "taught": True, "physically_verified": True}
-    )
-    path = tmp_path / "racks.json"
-    path.write_text(f"[{rack.model_dump_json()}]", encoding="utf-8")
-    store = RackStore(path)
+def test_changed_references_reset_verification(rack_database: sessionmaker[Session]) -> None:
+    store = create_rack_store(rack_database, mode="simulation")
+    rack = store.save_references("TU", REFERENCES)
+    with rack_database.begin() as session:
+        row = session.get(RackRow, "TU")
+        assert row is not None
+        row.physically_verified = True
     changed = REFERENCES.model_copy(update={"a2": Position(x=14, y=24, z=31)})
     updated = store.save_references(rack.rack_id, changed)
     assert updated.revision == rack.revision + 1
@@ -214,13 +217,21 @@ def test_changed_references_reset_verification(tmp_path: Path) -> None:
     assert updated.physically_verified is False
 
 
-def test_failed_persistence_leaves_configuration_unchanged(tmp_path: Path) -> None:
-    store = RackStore(tmp_path / "missing" / "racks.json")
-    rack = store.get("TU")
-    with pytest.raises(ControlError, match="Could not save"):
-        store.update(
-            "TU", RackSettings(name=rack.name, rack_type=rack.rack_type, rows=8, columns=8)
+def test_failed_persistence_leaves_configuration_unchanged(
+    rack_database: sessionmaker[Session],
+) -> None:
+    store = create_rack_store(rack_database, mode="simulation")
+    rack = store.save_references("TU", REFERENCES)
+    with rack_database.begin() as session:
+        session.execute(
+            text(
+                "CREATE TRIGGER reject_reference_write BEFORE INSERT ON p1_rack_references "
+                "BEGIN SELECT RAISE(ABORT, 'rejected reference'); END"
+            )
         )
+    changed = REFERENCES.model_copy(update={"a2": Position(x=14, y=24, z=31)})
+    with pytest.raises(ControlError, match="Could not save"):
+        store.save_references("TU", changed)
     assert store.get("TU") == rack
 
 
@@ -243,11 +254,13 @@ def test_active_homing_blocks_rack_mutations(
             response = client.put(path, json=payload)
             assert response.status_code == 409
             assert response.json()["detail"]["code"] == "concurrent_operation"
-        assert not settings.p1_rack_config_file.exists()
+        rack = client.get(f"{BASE}/TU").json()
+        assert rack["revision"] == 1
+        assert rack["taught"] is False
 
 
 def test_live_rack_writes_persist_without_moonraker(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, rack_database: sessionmaker[Session]
 ) -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         pytest.fail(f"Rack configuration contacted Moonraker: {request.method} {request.url.path}")
@@ -271,6 +284,6 @@ def test_live_rack_writes_persist_without_moonraker(
         assert taught.status_code == 200
         assert taught.json()["taught"] is True
 
-    rack = RackStore(settings.p1_rack_config_file).get("TU")
+    rack = create_rack_store(rack_database, mode="live").get("TU")
     assert rack.rows == 3
     assert rack.references == REFERENCES

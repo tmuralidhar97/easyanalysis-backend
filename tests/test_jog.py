@@ -13,6 +13,8 @@ from app.devices.controller import SimulatedExecutor
 from app.devices.status import AXES, Position
 from app.main import create_app
 
+pytestmark = pytest.mark.usefixtures("rack_database")
+
 BASE = "/api/v1/devices/p1"
 BODY = {"axis": "x", "direction": "positive", "step_mm": 1, "operator_confirmed": True}
 KEY = {"Idempotency-Key": "one-jog"}
@@ -27,7 +29,6 @@ def settings(tmp_path: Path) -> Settings:
         manual_jog_xy_speed_mm_s=4,
         manual_jog_z_speed_mm_s=1,
         homing_inhibit_file=tmp_path / "p1-operation",
-        p1_rack_config_file=tmp_path / "racks.json",
     )
 
 

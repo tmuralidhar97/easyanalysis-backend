@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.devices.commands import HomingAxes
 from app.devices.errors import ControlErrorCode
+from app.devices.status import Position
 
 
 class HomeRequest(BaseModel):
@@ -57,6 +58,19 @@ class ControlStatus(BaseModel):
     operator_confirmation_required: bool
     operation_in_progress: bool
     homing: dict[HomingAxes, HomingAvailability]
+
+
+class OperationReconciliation(BaseModel):
+    operation_id: UUID | None
+    position: Position
+    observed_at: datetime
+
+
+class OperationReconciliationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: UUID | None
+    operator_confirmed: StrictBool
 
 
 class ErrorDetail(BaseModel):

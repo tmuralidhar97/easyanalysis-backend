@@ -23,6 +23,9 @@ class ControlErrorCode(StrEnum):
     RACK_UNTAUGHT = "rack_not_taught"
     RACK_REVISION_CONFLICT = "rack_revision_conflict"
     RACK_STORAGE_UNAVAILABLE = "rack_storage_unavailable"
+    TIP_INVENTORY_CONFLICT = "tip_inventory_conflict"
+    TIP_INVENTORY_UNAVAILABLE = "tip_inventory_unavailable"
+    TIP_ATTACHMENT_CONFLICT = "tip_attachment_conflict"
 
 
 class ControlError(Exception):

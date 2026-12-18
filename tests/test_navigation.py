@@ -3,18 +3,24 @@ import json
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
 from app.devices.commands import HomingAxes
 from app.devices.controller import SimulatedExecutor
-from app.devices.racks import RackStore
 from app.devices.status import AXES, Position, now
 from app.main import create_app
+from app.rack_database import create_rack_store
 from app.schemas.racks import RackReferences
+from app.tip_inventory import TipInventoryRow
+from app.tip_transfer import TipAttachmentRow
+
+pytestmark = pytest.mark.usefixtures("rack_database")
 
 RACK = "/api/v1/devices/p1/racks/TU"
 POSITION = f"{RACK}/positions/B2"
@@ -30,7 +36,7 @@ REFERENCES = RackReferences(
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
+def settings(tmp_path: Path, rack_database: sessionmaker[Session]) -> Settings:
     config = Settings(
         device_mode="live",
         machine_control_enabled=True,
@@ -40,9 +46,8 @@ def settings(tmp_path: Path) -> Settings:
         rack_navigation_z_speed_mm_s=2,
         rack_navigation_tolerance_mm=0.1,
         homing_inhibit_file=tmp_path / "p1-operation",
-        p1_rack_config_file=tmp_path / "racks.json",
     )
-    RackStore(config.p1_rack_config_file).save_references("TU", REFERENCES)
+    create_rack_store(rack_database, mode="live").save_references("TU", REFERENCES)
     return config
 
 
@@ -56,6 +61,7 @@ class NavigationPrinter:
         self.scripts: list[str] = []
         self.events: list[str] = []
         self.fault: str | None = None
+        self.post_ack_timeouts = 0
         self.ready = True
         self.live_velocity = 0.0
         self.mesh: object = [[]]
@@ -83,14 +89,19 @@ class NavigationPrinter:
                 self.position[0] += 0.2
             if self.fault == "drift_x":
                 self.position[0] += 0.075
+            if self.fault == "lost_final_ack" and len(self.scripts) == 3:
+                raise httpx.ReadTimeout("Lost final response", request=request)
             return httpx.Response(200, json={"result": "ok"})
         if request.url.path == "/printer/info":
+            if self.scripts and self.post_ack_timeouts:
+                self.post_ack_timeouts -= 1
+                raise httpx.ReadTimeout("Lost telemetry response", request=request)
             return httpx.Response(
                 200, json={"result": {"state": "ready" if self.ready else "startup"}}
             )
         assert request.url.path == "/printer/objects/query"
-        assert request.url.params["gcode_move"] == "position"
-        assert "axis_minimum" in request.url.params["toolhead"]
+        if "axis_minimum" in request.url.params["toolhead"]:
+            assert request.url.params["gcode_move"] == "position"
         self.events.append("telemetry")
         x, y, z = self.position
         return httpx.Response(
@@ -391,10 +402,10 @@ def test_navigation_rejects_stale_telemetry(
 
 
 def test_live_navigation_rejects_simulated_references(
-    settings: Settings, printer: NavigationPrinter
+    settings: Settings, printer: NavigationPrinter, rack_database: sessionmaker[Session]
 ) -> None:
-    simulated = RackStore(settings.p1_rack_config_file, mode="simulation")
-    rack = simulated.save_references("TU", REFERENCES)
+    store = create_rack_store(rack_database, mode="simulation")
+    rack = store.save_references("TU", REFERENCES)
     with TestClient(create_app(settings)) as client:
         response = client.post(MOVE, json={**REQUEST, "expected_revision": rack.revision})
         assert response.status_code == 409
@@ -677,13 +688,13 @@ def test_single_action_rejects_assumed_source_and_stops_after_failed_lift(
 
 
 def test_local_clearance_uses_higher_destination_on_sloped_rack_in_simulation(
-    settings: Settings,
+    settings: Settings, rack_database: sessionmaker[Session]
 ) -> None:
     simulation = settings.model_copy(
         update={"device_mode": "simulation", "simulation_commands_enabled": True}
     )
-    store = RackStore(simulation.p1_rack_config_file, mode="simulation")
     sloped = REFERENCES.model_copy(update={"a2": Position(x=25, y=30, z=6)})
+    store = create_rack_store(rack_database, mode="simulation")
     rack = store.save_references("TU", sloped)
     path = f"{RACK}/positions/A5/move-to"
     app = create_app(simulation)
@@ -698,3 +709,315 @@ def test_local_clearance_uses_higher_destination_on_sloped_rack_in_simulation(
         )
         assert response.status_code == 200
         assert response.json()["position"] == {"x": 40, "y": 30, "z": 9}
+
+
+SAMPLE = "/api/v1/devices/p1/racks/U/positions/A2"
+CUVETTE = "/api/v1/devices/p1/racks/Q/positions/B2"
+SAMPLE_REFERENCES = RackReferences(
+    a1=Position(x=40, y=20, z=10),
+    a2=Position(x=45, y=20, z=11),
+    b1=Position(x=40, y=25, z=10),
+)
+CUVETTE_REFERENCES = RackReferences(
+    a1=Position(x=60, y=50, z=8),
+    a2=Position(x=66, y=50, z=8),
+    b1=Position(x=60, y=56, z=9),
+)
+
+
+@pytest.fixture
+def working_settings(settings: Settings, rack_database: sessionmaker[Session]) -> Settings:
+    store = create_rack_store(rack_database, mode="live")
+    sample = store.save_references("U", SAMPLE_REFERENCES)
+    cuvette = store.save_references("Q", CUVETTE_REFERENCES)
+    tip_rack_revision = store.get("TU").revision
+    with rack_database.begin() as session:
+        updated_at = now().replace(tzinfo=None)
+        session.add(
+            TipInventoryRow(rack_id="TU", position_id="A1", status="in_use", updated_at=updated_at)
+        )
+        session.flush()
+        session.add(
+            TipAttachmentRow(
+                id=1,
+                status="attached",
+                rack_id="TU",
+                position_id="A1",
+                rack_revision=tip_rack_revision,
+                updated_at=updated_at,
+            )
+        )
+    return settings.model_copy(
+        update={
+            "p1_sample_working_height_verified_revision": sample.revision,
+            "p1_cuvette_working_height_verified_revision": cuvette.revision,
+        }
+    )
+
+
+def test_working_approaches_and_retraction_use_verified_paths(
+    working_settings: Settings, printer: NavigationPrinter
+) -> None:
+    with TestClient(create_app(working_settings)) as client:
+        sample_preview = client.get(f"{SAMPLE}/move-to").json()
+        assert sample_preview["allowed"] is True
+        assert sample_preview["target"] == {"x": 45, "y": 20, "z": 11}
+        sample = client.post(f"{SAMPLE}/approach", json=REQUEST)
+        assert sample.status_code == 200
+        assert sample.json()["position"] == sample_preview["target"]
+        assert sample.json()["physically_verified"] is False
+        assert printer.events == [
+            "telemetry",
+            "telemetry",
+            "G1 Z28.0 F120",
+            "telemetry",
+            "G1 X35.0 Y5.0 F1200",
+            "telemetry",
+            "G1 Z-29.0 F120",
+            "telemetry",
+        ]
+        retracted = client.post(RAISE, json={"operator_confirmed": True})
+        assert retracted.status_code == 200
+        assert retracted.json()["position"] == {"x": 45, "y": 20, "z": 40}
+        printer.events.clear()
+        cuvette = client.post(f"{CUVETTE}/approach", json=REQUEST)
+        assert cuvette.status_code == 200
+        assert cuvette.json()["position"] == {"x": 66, "y": 56, "z": 9}
+        assert [event for event in printer.events if event != "telemetry"] == [
+            "G1 X21.0 Y36.0 F1200",
+            "G1 Z-31.0 F120",
+        ]
+        assert client.get("/api/v1/devices/p1/tip-attachment").json()["status"] == "attached"
+    assert not working_settings.homing_inhibit_file.exists()
+
+
+@pytest.mark.parametrize("verified_revision", [None, 1])
+def test_working_descent_requires_current_verified_revision_on_all_entry_points(
+    working_settings: Settings, printer: NavigationPrinter, verified_revision: int | None
+) -> None:
+    unapproved = working_settings.model_copy(
+        update={"p1_sample_working_height_verified_revision": verified_revision}
+    )
+    with TestClient(create_app(unapproved)) as client:
+        for action in ("move-to", "lower"):
+            preview = client.get(f"{SAMPLE}/{action}").json()
+            assert preview["allowed"] is False
+            assert preview["reason_code"] == "unvalidated_hardware"
+            assert client.post(f"{SAMPLE}/{action}", json=REQUEST).status_code == 403
+        assert client.post(f"{SAMPLE}/approach", json=REQUEST).status_code == 403
+        assert client.get(f"{SAMPLE}/move-above").json()["allowed"] is True
+    assert not printer.scripts
+
+
+def test_approach_rejects_stale_request_out_of_bounds_and_invalid_motion_state(
+    working_settings: Settings, printer: NavigationPrinter
+) -> None:
+    with TestClient(create_app(working_settings)) as client:
+        assert (
+            client.post(f"{SAMPLE}/approach", json={**REQUEST, "expected_revision": 1}).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                f"{SAMPLE}/approach", json={**REQUEST, "operator_confirmed": False}
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(f"{SAMPLE.replace('/A2', '/C1')}/approach", json=REQUEST).status_code == 422
+        )
+        printer.axes = "xy"
+        assert client.post(f"{CUVETTE}/approach", json=REQUEST).status_code == 409
+        printer.axes = "xyz"
+        printer.mesh = [["invalid"]]
+        assert client.post(f"{CUVETTE}/approach", json=REQUEST).status_code == 503
+    assert not printer.scripts
+
+
+@pytest.mark.parametrize("attachment", ["unresolved", "empty", "unknown"])
+def test_approach_requires_a_confirmed_tip(
+    working_settings: Settings,
+    printer: NavigationPrinter,
+    rack_database: sessionmaker[Session],
+    attachment: str,
+) -> None:
+    with rack_database.begin() as session:
+        row = session.get(TipAttachmentRow, 1)
+        assert row is not None
+        if attachment == "unknown":
+            session.delete(row)
+        else:
+            row.status = attachment
+    with TestClient(create_app(working_settings)) as client:
+        response = client.post(f"{CUVETTE}/approach", json=REQUEST)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "tip_attachment_conflict"
+    assert not printer.scripts
+
+
+def test_failed_horizontal_approach_inhibits_movement_across_restart(
+    working_settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.fault = "xy_mismatch"
+    with TestClient(create_app(working_settings)) as client:
+        response = client.post(f"{SAMPLE}/approach", json=REQUEST)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "unknown_operation_outcome"
+        assert len(printer.scripts) == 2
+        assert printer.position[2] == 40
+    with TestClient(create_app(working_settings)) as restarted:
+        assert restarted.post(f"{CUVETTE}/approach", json=REQUEST).status_code == 409
+        assert restarted.post(RAISE, json={"operator_confirmed": True}).status_code == 409
+    assert len(printer.scripts) == 2
+    assert working_settings.homing_inhibit_file.exists()
+
+
+def test_acknowledged_approach_retries_telemetry_without_replaying_motion(
+    working_settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.post_ack_timeouts = 1
+    with TestClient(create_app(working_settings)) as client:
+        response = client.post(f"{SAMPLE}/approach", json=REQUEST)
+        assert response.status_code == 200
+        assert response.json()["position"] == {"x": 45, "y": 20, "z": 11}
+        assert len(printer.scripts) == 3
+        assert not working_settings.homing_inhibit_file.exists()
+        response = client.post(f"{CUVETTE}/approach", json=REQUEST)
+        assert response.status_code == 200
+        assert response.json()["position"] == {"x": 66, "y": 56, "z": 9}
+        assert len(printer.scripts) == 6
+
+
+def test_approach_reports_the_cause_of_a_required_reconciliation(
+    working_settings: Settings, printer: NavigationPrinter
+) -> None:
+    printer.fault = "under_clearance"
+    with TestClient(create_app(working_settings)) as client:
+        response = client.post(f"{SAMPLE}/approach", json=REQUEST)
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["code"] == "unknown_operation_outcome"
+        assert "below the required clearance" in detail["message"]
+        assert len(printer.scripts) == 1
+        assert working_settings.homing_inhibit_file.exists()
+
+
+def test_reteaching_requires_working_height_reverification(
+    working_settings: Settings, printer: NavigationPrinter, rack_database: sessionmaker[Session]
+) -> None:
+    store = create_rack_store(rack_database, mode="live")
+    updated = store.save_references(
+        "Q", CUVETTE_REFERENCES.model_copy(update={"a2": Position(x=66, y=50, z=10)})
+    )
+    with TestClient(create_app(working_settings)) as client:
+        response = client.post(
+            f"{CUVETTE}/approach", json={**REQUEST, "expected_revision": updated.revision}
+        )
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "unvalidated_hardware"
+    assert not printer.scripts
+
+
+def test_simulated_approach_requires_simulated_tip_and_preserves_live_inventory(
+    working_settings: Settings, printer: NavigationPrinter, rack_database: sessionmaker[Session]
+) -> None:
+    store = create_rack_store(rack_database, mode="simulation")
+    cuvette = store.save_references("Q", CUVETTE_REFERENCES)
+    simulation = working_settings.model_copy(
+        update={
+            "device_mode": "simulation",
+            "simulation_commands_enabled": True,
+            "p1_cuvette_working_height_verified_revision": cuvette.revision,
+        }
+    )
+    payload = {**REQUEST, "expected_revision": cuvette.revision}
+    with TestClient(create_app(simulation)) as client:
+        assert client.post(f"{CUVETTE}/approach", json=payload).status_code == 409
+    app = create_app(simulation.model_copy(update={"p1_simulated_working_tip_attached": True}))
+    with TestClient(app) as client:
+        app.state.device.apply_simulated_operation(
+            position=Position(x=10, y=15, z=12), homed_axes=AXES
+        )
+        result = client.post(f"{CUVETTE}/approach", json=payload)
+        assert result.status_code == 200
+        assert result.json()["mode"] == "simulation"
+        assert result.json()["position"] == {"x": 66, "y": 56, "z": 9}
+        assert client.post(RAISE, json={"operator_confirmed": True}).json()["position"] == {
+            "x": 66,
+            "y": 56,
+            "z": 40,
+        }
+    with rack_database() as session:
+        attachment = session.get(TipAttachmentRow, 1)
+        tip = session.get(TipInventoryRow, ("TU", "A1"))
+        assert attachment is not None and attachment.status == "attached"
+        assert tip is not None and tip.status == "in_use"
+    assert not printer.events
+
+
+def test_working_approach_uses_existing_operation_lock(
+    working_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    rack_database: sessionmaker[Session],
+) -> None:
+    async def hold_homing(executor: SimulatedExecutor, axes: HomingAxes) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(SimulatedExecutor, "home", hold_homing)
+    rack = create_rack_store(rack_database, mode="simulation").save_references(
+        "U", SAMPLE_REFERENCES
+    )
+    simulation = working_settings.model_copy(
+        update={
+            "device_mode": "simulation",
+            "simulation_commands_enabled": True,
+            "p1_simulated_working_tip_attached": True,
+            "p1_sample_working_height_verified_revision": rack.revision,
+        }
+    )
+    with TestClient(create_app(simulation)) as client:
+        assert client.post("/api/v1/devices/p1/home", json={"axes": "all"}).status_code == 202
+        response = client.post(
+            f"{SAMPLE}/approach", json={**REQUEST, "expected_revision": rack.revision}
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "concurrent_operation"
+
+
+def test_reconcile_completed_move_with_lost_final_ack(
+    settings: Settings, printer: NavigationPrinter
+) -> None:
+    move = f"{RACK}/positions/A4/move-to"
+    recovery = "/api/v1/devices/p1/operation-recovery"
+    printer.fault = "lost_final_ack"
+    with TestClient(create_app(settings)) as client:
+        failed = client.post(move, json=REQUEST)
+        assert failed.status_code == 409, failed.text
+        assert failed.json()["detail"]["code"] == "unknown_operation_outcome"
+        assert client.get(move).json()["allowed"] is False
+        assert len(printer.scripts) == 3
+        assert printer.position == [35.0, 30.0, 5.0]
+
+        reviewed = client.get(recovery).json()
+        operation_id = reviewed["operation_id"]
+        assert operation_id
+        assert reviewed["position"] == {"x": 35, "y": 30, "z": 5}
+
+        payload = {"operation_id": operation_id, "operator_confirmed": True}
+        assert (
+            client.post(recovery, json={**payload, "operator_confirmed": False}).status_code == 403
+        )
+        assert (
+            client.post(recovery, json={**payload, "operation_id": str(uuid4())}).status_code == 409
+        )
+        printer.live_velocity = 1.0
+        assert client.post(recovery, json=payload).status_code == 409
+        assert settings.homing_inhibit_file.exists()
+        printer.live_velocity = 0.0
+
+        cleared = client.post(recovery, json=payload)
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["operation_id"] is None
+        assert not settings.homing_inhibit_file.exists()
+        assert client.get(move).json()["allowed"] is True
+        assert len(printer.scripts) == 3

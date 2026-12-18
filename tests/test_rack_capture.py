@@ -14,6 +14,8 @@ from app.devices.controller import SimulatedExecutor
 from app.devices.status import AXES, Position, now
 from app.main import create_app
 
+pytestmark = pytest.mark.usefixtures("rack_database")
+
 CAPTURE = "/api/v1/devices/p1/toolhead-position"
 RACK = "/api/v1/devices/p1/racks/TU"
 
@@ -22,7 +24,6 @@ RACK = "/api/v1/devices/p1/racks/TU"
 def live_settings(tmp_path: Path) -> Settings:
     return Settings(
         device_mode="live",
-        p1_rack_config_file=tmp_path / "racks.json",
         homing_inhibit_file=tmp_path / "homing-inhibit",
     )
 
@@ -104,7 +105,9 @@ def test_live_capture_and_explicit_save(
         assert capture["stationary"] is True
         assert capture["physically_verified"] is False
         assert started <= datetime.fromisoformat(capture["captured_at"]) <= now()
-        assert not live_settings.p1_rack_config_file.exists()
+        rack = client.get(RACK).json()
+        assert rack["revision"] == 1
+        assert rack["references"] == {"a1": None, "a2": None, "b1": None}
 
         payload = {"a1": capture, "a2": a2.json(), "b1": b1.json()}
         saved = client.put(f"{RACK}/references", json=payload)

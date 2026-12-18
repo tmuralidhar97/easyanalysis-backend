@@ -1,12 +1,7 @@
-import os
 import re
-from contextlib import suppress
 from dataclasses import dataclass
 from math import hypot, isfinite
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-
-from pydantic import TypeAdapter
+from typing import Protocol
 
 from app.devices.errors import ControlError, ControlErrorCode
 from app.devices.status import AXES, Position
@@ -23,7 +18,6 @@ from app.schemas.racks import (
 Vector = tuple[float, float, float]
 _ZERO: Vector = (0.0, 0.0, 0.0)
 _POSITION_ID = re.compile(r"([A-Z]+)([1-9][0-9]*)", re.ASCII | re.IGNORECASE)
-_RACK_FILE = TypeAdapter(list[RackConfiguration])
 
 
 def _row_label(row: int) -> str:
@@ -35,18 +29,22 @@ def _row_label(row: int) -> str:
     return label
 
 
-def _indices(position_id: str, rack: RackConfiguration) -> tuple[int, int]:
+def rack_position_id(row: int, column: int) -> str:
+    return f"{_row_label(row)}{column + 1}"
+
+
+def rack_position_indices(position_id: str, *, rows: int, columns: int) -> tuple[int, int]:
     match = _POSITION_ID.fullmatch(position_id)
     if match is not None:
         label, number = match.groups()
         row = 0
         for letter in label.upper():
             row = row * 26 + ord(letter) - ord("A") + 1
-            if row > rack.rows:
+            if row > rows:
                 break
-        if row <= rack.rows and len(number) <= len(str(rack.columns)):
+        if row <= rows and len(number) <= len(str(columns)):
             column = int(number)
-            if column <= rack.columns:
+            if column <= columns:
                 return row - 1, column - 1
     raise ControlError(ControlErrorCode.INVALID_COMMAND, "Position ID is invalid for this P1 rack.")
 
@@ -134,12 +132,12 @@ class RackPositionCalculator:
         return RackPosition(
             rack_id=rack.rack_id,
             revision=rack.revision,
-            position_id=f"{_row_label(row)}{column + 1}",
+            position_id=rack_position_id(row, column),
             coordinates=geometry.coordinates(row, column),
         )
 
     def calculate(self, rack: RackConfiguration, position_id: str) -> RackPosition:
-        row, column = _indices(position_id, rack)
+        row, column = rack_position_indices(position_id, rows=rack.rows, columns=rack.columns)
         return self._position(rack, self._geometry(rack), row, column)
 
     def calculate_all(self, rack: RackConfiguration) -> list[RackPosition]:
@@ -164,24 +162,33 @@ def default_racks() -> list[RackConfiguration]:
     ]
 
 
-class RackStore:
-    """Local P1 rack configuration for the backend's single controller process."""
+def validate_rack_geometry(rack: RackConfiguration, references: RackReferences) -> None:
+    geometry = RackGeometry.from_references(rack, references)
+    for row, column in (
+        (0, rack.columns - 1),
+        (rack.rows - 1, 0),
+        (rack.rows - 1, rack.columns - 1),
+    ):
+        geometry.coordinates(row, column)
 
-    def __init__(self, path: Path, *, mode: RackTeachingMode = "live") -> None:
-        self._path = path.absolute()
+
+class RackStorage(Protocol):
+    def list(self) -> list[RackConfiguration]: ...
+
+    def get(self, rack_id: str) -> RackConfiguration | None: ...
+
+    def save(self, previous: RackConfiguration, updated: RackConfiguration) -> None: ...
+
+
+class RackStore:
+    """Apply P1 rack rules to stored configurations."""
+
+    def __init__(self, storage: RackStorage, *, mode: RackTeachingMode = "live") -> None:
+        self._storage = storage
         self._mode = mode
-        self._racks = {rack.rack_id: rack for rack in default_racks()}
-        try:
-            data = self._path.read_bytes()
-        except FileNotFoundError:
-            return
-        racks = _RACK_FILE.validate_json(data)
-        if len({rack.rack_id for rack in racks}) != len(racks):
-            raise ValueError(f"Duplicate rack IDs in {self._path}")
-        self._racks.update((rack.rack_id, rack) for rack in racks)
 
     def list(self) -> list[RackConfiguration]:
-        return [self._for_mode(rack) for rack in self._racks.values()]
+        return [self._for_mode(rack) for rack in self._storage.list()]
 
     def get(self, rack_id: str) -> RackConfiguration:
         return self._for_mode(self._get(rack_id))
@@ -198,10 +205,10 @@ class RackStore:
         return rack
 
     def _get(self, rack_id: str) -> RackConfiguration:
-        try:
-            return self._racks[rack_id]
-        except KeyError:
-            raise ControlError(ControlErrorCode.RACK_NOT_FOUND, "P1 rack was not found.") from None
+        rack = self._storage.get(rack_id)
+        if rack is None:
+            raise ControlError(ControlErrorCode.RACK_NOT_FOUND, "P1 rack was not found.")
+        return rack
 
     def update(self, rack_id: str, settings: RackSettings) -> RackConfiguration:
         rack = self._get(rack_id)
@@ -246,13 +253,7 @@ class RackStore:
 
     def save_references(self, rack_id: str, references: RackReferences) -> RackConfiguration:
         rack = self._get(rack_id)
-        geometry = RackGeometry.from_references(rack, references)
-        for row, column in (
-            (0, rack.columns - 1),
-            (rack.rows - 1, 0),
-            (rack.rows - 1, rack.columns - 1),
-        ):
-            geometry.coordinates(row, column)
+        validate_rack_geometry(rack, references)
         if rack.taught and rack.references == references and rack.reference_mode == self._mode:
             return rack
         return self._save(
@@ -267,22 +268,5 @@ class RackStore:
 
     def _save(self, rack: RackConfiguration, changes: dict[str, object]) -> RackConfiguration:
         updated = rack.model_copy(update={**changes, "revision": rack.revision + 1})
-        racks = {**self._racks, rack.rack_id: updated}
-        temporary_path = None
-        try:
-            with NamedTemporaryFile(dir=self._path.parent, delete=False) as temporary:
-                temporary_path = Path(temporary.name)
-                temporary.write(_RACK_FILE.dump_json(list(racks.values()), indent=2))
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            temporary_path.replace(self._path)
-        except OSError:
-            raise ControlError(
-                ControlErrorCode.RACK_STORAGE_UNAVAILABLE, "Could not save P1 rack configuration."
-            ) from None
-        finally:
-            if temporary_path is not None:
-                with suppress(OSError):
-                    temporary_path.unlink(missing_ok=True)
-        self._racks = racks
+        self._storage.save(rack, updated)
         return updated

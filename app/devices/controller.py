@@ -1,10 +1,10 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
-from math import isclose
+from math import isclose, isfinite
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -32,6 +32,8 @@ from app.schemas.homing import (
     HomingAccepted,
     HomingAvailability,
     HomingOperation,
+    OperationReconciliation,
+    OperationReconciliationRequest,
     OperationStatus,
 )
 from app.schemas.jog import JogAvailability, JogRequest, JogResult
@@ -43,7 +45,6 @@ from app.schemas.navigation import (
     MoveAboveRequest,
     MoveAboveResult,
     MoveToPositionPreview,
-    MoveToPositionRequest,
     MoveToPositionResult,
     RaiseToSafeHeightRequest,
     VerticalMovePreview,
@@ -68,6 +69,10 @@ class MachineController:
         teaching_observation: Callable[[], Awaitable[HomingObservation]] | None = None,
         jog_control: JogControl | None = None,
         rack_navigation: RackNavigation | None = None,
+        check_tip_motion: Callable[[], None] | None = None,
+        working_height_revisions: Mapping[str, int | None] | None = None,
+        check_working_tip: Callable[[], None] | None = None,
+        simulated_working_tip_attached: bool = False,
         clock: Callable[[], datetime] = now,
     ) -> None:
         self._device = device
@@ -80,6 +85,10 @@ class MachineController:
         self._teaching_observation = teaching_observation
         self._jog_control = jog_control
         self._rack_navigation = rack_navigation
+        self._check_tip_motion = check_tip_motion
+        self._working_height_revisions = working_height_revisions or {}
+        self._check_working_tip = check_working_tip
+        self._simulated_working_tip_attached = simulated_working_tip_attached
         self._clock = clock
         self._tracker = MachineStateTracker()
         self._operation_lock = asyncio.Lock()
@@ -137,6 +146,8 @@ class MachineController:
     def _require_motion_authorization(
         self, action: str, *, live_available: bool, disabled_message: str
     ) -> None:
+        if self._check_tip_motion is not None:
+            self._check_tip_motion()
         if self.fault_code == ControlErrorCode.UNKNOWN_OUTCOME:
             raise ControlError(
                 ControlErrorCode.UNKNOWN_OUTCOME,
@@ -260,11 +271,13 @@ class MachineController:
             return result
 
     @asynccontextmanager
-    async def _track_movement(self, operation: str) -> AsyncIterator[None]:
+    async def _track_movement(
+        self, operation: str, *, operation_id: UUID | None = None
+    ) -> AsyncIterator[None]:
         homing = self._homing_control
         inhibit = homing.inhibit if self._mode == "live" and homing is not None else None
         if inhibit is not None:
-            inhibit.arm(uuid4())
+            inhibit.arm(operation_id or uuid4())
         try:
             yield
             if inhibit is not None:
@@ -275,9 +288,10 @@ class MachineController:
         except Exception as exc:  # noqa: BLE001
             self._record_unknown_outcome()
             logger.warning("P1 %s outcome unknown: %r", operation, exc)
+            detail = f" {exc}" if isinstance(exc, ControlError) else ""
             raise ControlError(
                 ControlErrorCode.UNKNOWN_OUTCOME,
-                f"P1 {operation} outcome is unknown. Reconcile P1 before retrying.",
+                f"P1 {operation} outcome is unknown.{detail} Reconcile P1 before retrying.",
             ) from None
 
     async def _confirm_motion(
@@ -288,26 +302,50 @@ class MachineController:
         tolerance: float,
         minimum_z: float | None = None,
     ) -> tuple[Position, TravelLimits | None]:
-        async with asyncio.timeout(10):
-            while True:
-                observation = await observe()
-                position = self._validate_motion(observation, require_stationary=False)
-                if observation.stationary is True:
-                    if (minimum_z is None or position.z >= minimum_z) and all(
-                        isclose(
-                            getattr(position, axis),
-                            getattr(target, axis),
-                            rel_tol=0,
-                            abs_tol=tolerance,
-                        )
-                        for axis in AXES
-                    ):
-                        return position, observation.limits
-                    raise ControlError(
-                        ControlErrorCode.UNKNOWN_OUTCOME,
-                        "P1 stopped outside the expected travel position.",
-                    )
-                await asyncio.sleep(0.15)
+        last_issue = "Stationary telemetry was not confirmed."
+        try:
+            async with asyncio.timeout(10):
+                while True:
+                    try:
+                        observation = await observe()
+                        position = self._validate_motion(observation, require_stationary=False)
+                    except ControlError as exc:
+                        if exc.code not in {
+                            ControlErrorCode.DISCONNECTED,
+                            ControlErrorCode.MOONRAKER_COMMUNICATION,
+                            ControlErrorCode.STALE_TELEMETRY,
+                        }:
+                            raise
+                        # The command was already acknowledged. Only retry reading telemetry.
+                        last_issue = str(exc)
+                    else:
+                        if observation.stationary is True:
+                            if minimum_z is not None and position.z < minimum_z:
+                                raise ControlError(
+                                    ControlErrorCode.UNKNOWN_OUTCOME,
+                                    f"P1 stopped at Z {position.z:.9g} mm, below the required "
+                                    f"clearance of {minimum_z:.9g} mm.",
+                                )
+                            if not all(
+                                isclose(
+                                    getattr(position, axis),
+                                    getattr(target, axis),
+                                    rel_tol=0,
+                                    abs_tol=tolerance,
+                                )
+                                for axis in AXES
+                            ):
+                                raise ControlError(
+                                    ControlErrorCode.UNKNOWN_OUTCOME,
+                                    "P1 stopped outside the expected travel position.",
+                                )
+                            return position, observation.limits
+                        last_issue = "Stationary telemetry was not confirmed."
+                    await asyncio.sleep(0.15)
+        except TimeoutError:
+            raise ControlError(
+                ControlErrorCode.UNKNOWN_OUTCOME, f"P1 motion verification timed out. {last_issue}"
+            ) from None
 
     def _rack_navigation_controls(
         self,
@@ -349,6 +387,39 @@ class MachineController:
                 "Teach this rack with live machine coordinates before navigating.",
             )
         return calculator.calculate(rack, position_id)
+
+    def _require_working_position(
+        self, rack: RackConfiguration, target: Position, navigation: RackNavigation
+    ) -> None:
+        rack_type = {"U": "original_sample", "Q": "cuvette"}.get(rack.rack_id)
+        if rack_type is None:
+            return
+        if rack.rack_type != rack_type:
+            raise ControlError(
+                ControlErrorCode.INVALID_COMMAND, f"Rack {rack.rack_id} must have type {rack_type}."
+            )
+        if self._working_height_revisions.get(rack.rack_id) != rack.revision:
+            raise ControlError(
+                ControlErrorCode.UNVALIDATED_HARDWARE,
+                f"Verify the working heights for rack {rack.rack_id} revision {rack.revision}.",
+            )
+        if navigation.safe_z - target.z <= navigation.tolerance:
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS,
+                "The working height must be below safe travel Z by more than the positioning tolerance.",
+            )
+        if self._mode == "simulation":
+            if not self._simulated_working_tip_attached:
+                raise ControlError(
+                    ControlErrorCode.TIP_ATTACHMENT_CONFLICT,
+                    "A simulated attached pipette is required for working-position approach.",
+                )
+        elif self._check_working_tip is None:
+            raise ControlError(
+                ControlErrorCode.TIP_ATTACHMENT_CONFLICT, "P1 attachment state is unavailable."
+            )
+        else:
+            self._check_working_tip()
 
     async def preview_move_above(
         self,
@@ -490,6 +561,7 @@ class MachineController:
             navigation: RackNavigation, observe: Callable[[], Awaitable[JogObservation]]
         ) -> tuple[Position, Position]:
             calculated = self._navigation_rack_position(rack, calculator, position_id)
+            self._require_working_position(rack, calculated.coordinates, navigation)
             travel = await self._plan_lower(navigation, calculated.coordinates, observe)
             if store.get(rack_id).revision != rack.revision:
                 raise ControlError(
@@ -575,6 +647,7 @@ class MachineController:
         ) -> tuple[Position, Position]:
             nonlocal travel_z_mm
             destination = self._navigation_rack_position(rack, calculator, position_id)
+            self._require_working_position(rack, destination.coordinates, navigation)
             source = self._position_travel_source(rack, calculator, from_position_id)
             travel = await self._plan_position_travel(
                 navigation, destination.coordinates, source, observe
@@ -648,7 +721,9 @@ class MachineController:
         calculator: RackPositionCalculator,
         rack_id: str,
         position_id: str,
-        request: MoveToPositionRequest,
+        request: LowerToPositionRequest,
+        *,
+        from_position_id: str | None = None,
     ) -> MoveToPositionResult:
         async with self.reserve_rack_operation():
             navigation, observe = self._vertical_navigation_controls()
@@ -661,7 +736,8 @@ class MachineController:
             destination = self._navigation_rack_position(
                 rack, calculator, position_id, expected_revision=request.expected_revision
             )
-            source = self._position_travel_source(rack, calculator, request.from_position_id)
+            self._require_working_position(rack, destination.coordinates, navigation)
+            source = self._position_travel_source(rack, calculator, from_position_id)
             travel = await self._plan_position_travel(
                 navigation, destination.coordinates, source, observe
             )
@@ -669,9 +745,10 @@ class MachineController:
             position = travel.start
             moved = position != target
             if moved:
-                target, position = await self._execute_position_travel(
-                    navigation, observe, travel, destination.coordinates
-                )
+                async with self._track_movement("supervised rack travel"):
+                    target, position = await self._travel_and_lower(
+                        navigation, observe, travel, destination.coordinates
+                    )
             return MoveToPositionResult(
                 rack_id=rack.rack_id,
                 position_id=destination.position_id,
@@ -684,7 +761,25 @@ class MachineController:
                 travel_z_mm=travel.raised.z,
             )
 
-    async def _execute_position_travel(
+    async def move_to_sample(
+        self,
+        store: RackStore,
+        calculator: RackPositionCalculator,
+        position_id: str,
+        request: LowerToPositionRequest,
+    ) -> MoveToPositionResult:
+        return await self.move_to_position(store, calculator, "U", position_id, request)
+
+    async def move_to_cuvette(
+        self,
+        store: RackStore,
+        calculator: RackPositionCalculator,
+        position_id: str,
+        request: LowerToPositionRequest,
+    ) -> MoveToPositionResult:
+        return await self.move_to_position(store, calculator, "Q", position_id, request)
+
+    async def _travel_and_lower(
         self,
         navigation: RackNavigation,
         observe: Callable[[], Awaitable[JogObservation]],
@@ -692,29 +787,173 @@ class MachineController:
         destination: Position,
     ) -> tuple[Position, Position]:
         clearance = replace(navigation, safe_z=travel.raised.z)
-        async with self._track_movement("supervised rack travel"):
-            position = travel.start
-            limits = None
-            if travel.raised.z > position.z:
-                await self._travel_segment(navigation, position, travel.raised, navigation.z_speed)
-                position, limits = await self._confirm_motion(
-                    travel.raised,
-                    observe,
-                    tolerance=navigation.tolerance,
-                    minimum_z=clearance.safe_z,
-                )
-                clearance.travel_targets(position, destination, limits)
-            if (position.x, position.y) != (travel.traverse.x, travel.traverse.y):
-                traverse = Position(x=travel.traverse.x, y=travel.traverse.y, z=position.z)
-                await self._travel_segment(navigation, position, traverse, navigation.xy_speed)
-                position, limits = await self._confirm_motion(
-                    traverse, observe, tolerance=navigation.tolerance, minimum_z=clearance.safe_z
-                )
-            target = self._lower_target(clearance, position, destination, limits)
-            position = await self._submit_vertical_and_confirm(
-                navigation, observe, position, target, rack_position=destination
+        position = travel.start
+        limits = None
+        if travel.raised.z > position.z:
+            await self._travel_segment(navigation, position, travel.raised, navigation.z_speed)
+            position, limits = await self._confirm_motion(
+                travel.raised, observe, tolerance=navigation.tolerance, minimum_z=clearance.safe_z
             )
-            return target, position
+            clearance.travel_targets(position, destination, limits)
+        if (position.x, position.y) != (travel.traverse.x, travel.traverse.y):
+            traverse = Position(x=travel.traverse.x, y=travel.traverse.y, z=position.z)
+            await self._travel_segment(navigation, position, traverse, navigation.xy_speed)
+            position, limits = await self._confirm_motion(
+                traverse, observe, tolerance=navigation.tolerance, minimum_z=clearance.safe_z
+            )
+        target = self._lower_target(clearance, position, destination, limits)
+        position = await self._submit_vertical_and_confirm(
+            navigation, observe, position, target, rack_position=destination
+        )
+        return target, position
+
+    async def execute_tip_transfer(
+        self,
+        store: RackStore,
+        calculator: RackPositionCalculator,
+        position_id: str,
+        request: MoveAboveRequest,
+        *,
+        record_intent: Callable[[], UUID],
+        return_z_offset_mm: float = 0,
+        eject: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        # The transfer service holds the P1 operation lock for preflight, motion and persistence.
+        if self._mode != "live":
+            raise ControlError(ControlErrorCode.CONTROL_DISABLED, "Tip transfer requires live P1.")
+        if not request.operator_confirmed:
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS, "Confirm clearance for the entire tip transfer."
+            )
+        navigation, observe = self._vertical_navigation_controls()
+        rack = store.get("TU")
+        if rack.rack_type != "pipette_tip":
+            raise ControlError(ControlErrorCode.INVALID_COMMAND, "TU must be a pipette tip rack.")
+        calculated = self._navigation_rack_position(
+            rack, calculator, position_id, expected_revision=request.expected_revision
+        )
+        xyz = calculated.coordinates
+        target_z = xyz.z + return_z_offset_mm
+        if not isfinite(target_z):
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS, "The tip height is out of range."
+            )
+        if navigation.safe_z - target_z <= navigation.tolerance:
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS,
+                "The tip height must be below safe travel Z by more than the positioning tolerance.",
+            )
+        target = Position(x=xyz.x, y=xyz.y, z=target_z)
+        travel = await self._plan_position_travel(navigation, target, None, observe)
+        operation_id = record_intent()
+        async with self._track_movement("tip transfer", operation_id=operation_id):
+            lowered, _ = await self._travel_and_lower(navigation, observe, travel, target)
+            if eject is not None:
+                await eject()
+            current, limits = await self._confirm_motion(
+                lowered, observe, tolerance=navigation.tolerance
+            )
+            retract = navigation.vertical_target(current, navigation.safe_z, limits)
+            await self._submit_vertical_and_confirm(
+                navigation,
+                observe,
+                current,
+                retract,
+                minimum_z=navigation.safe_z,
+                rack_position=target,
+            )
+
+    async def review_operation(
+        self, confirmation: OperationReconciliationRequest | None = None
+    ) -> OperationReconciliation:
+        homing = self._homing_control
+        observe = self._teaching_observation
+        if self._mode != "live" or homing is None or homing.inhibit is None or observe is None:
+            raise ControlError(
+                ControlErrorCode.CONTROL_DISABLED, "P1 live recovery is unavailable."
+            )
+        if confirmation is not None and not confirmation.operator_confirmed:
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS, "Confirm that you inspected the P1 in person."
+            )
+        async with self.reserve_rack_operation():
+            if self.state == MachineState.STOPPED:
+                raise ControlError(ControlErrorCode.INVALID_STATE, "P1 is stopped.")
+            if self._check_tip_motion is not None:
+                self._check_tip_motion()
+            operation_id = homing.inhibit.pending_operation_id()
+            if operation_id is None and self.fault_code == ControlErrorCode.UNKNOWN_OUTCOME:
+                raise ControlError(
+                    ControlErrorCode.INHIBIT_UNAVAILABLE,
+                    "P1 could not identify the unresolved operation.",
+                )
+            if confirmation is not None and operation_id != confirmation.operation_id:
+                raise ControlError(
+                    ControlErrorCode.CONCURRENT_OPERATION,
+                    "The unresolved P1 operation changed. Review it again before confirming.",
+                )
+            observation = await observe()
+            status = observation.telemetry
+            validate_ready_telemetry(
+                status, fresh=self._is_fresh(status, self._clock()), mode=self._mode
+            )
+            if observation.stationary is not True or status.job_state not in {
+                "standby",
+                "complete",
+                "cancelled",
+            }:
+                raise ControlError(
+                    ControlErrorCode.INVALID_STATE, "P1 must be idle and stationary for recovery."
+                )
+            if status.position is None:
+                raise ControlError(
+                    ControlErrorCode.INVALID_TELEMETRY, "P1 coordinates are unavailable."
+                )
+            if confirmation is not None:
+                if operation_id is not None:
+                    if homing.inhibit.pending_operation_id() != operation_id:
+                        raise ControlError(
+                            ControlErrorCode.CONCURRENT_OPERATION,
+                            "The unresolved P1 operation changed. Review it again before confirming.",
+                        )
+                    homing.inhibit.clear_after_completion()
+                    if self._fault_code == ControlErrorCode.UNKNOWN_OUTCOME:
+                        self._tracker = MachineStateTracker()
+                        self._fault_code = None
+                        self._observe(status)
+                    logger.info(
+                        "Operator reconciled P1 operation %s at %s", operation_id, status.position
+                    )
+                operation_id = None
+            return OperationReconciliation(
+                operation_id=operation_id, position=status.position, observed_at=status.observed_at
+            )
+
+    async def reconcile_tip_motion(self, operation_id: UUID | None) -> None:
+        homing = self._homing_control
+        observe = self._teaching_observation
+        if self._mode != "live" or homing is None or homing.inhibit is None or observe is None:
+            raise ControlError(
+                ControlErrorCode.CONTROL_DISABLED, "Tip reconciliation requires live P1."
+            )
+        observation = await observe()
+        status = observation.telemetry
+        validate_ready_telemetry(
+            status, fresh=self._is_fresh(status, self._clock()), mode=self._mode
+        )
+        if observation.stationary is not True or status.job_state not in {
+            "standby",
+            "complete",
+            "cancelled",
+        }:
+            raise ControlError(
+                ControlErrorCode.INVALID_STATE, "P1 must be idle and stationary to reconcile a tip."
+            )
+        homing.inhibit.reconcile_tip_transfer(operation_id)
+        if operation_id is not None and self._fault_code == ControlErrorCode.UNKNOWN_OUTCOME:
+            self._tracker = MachineStateTracker()
+            self._fault_code = None
+            self._observe(status)
 
     async def lower_to_position(
         self,
@@ -727,12 +966,14 @@ class MachineController:
         async with self.reserve_rack_operation():
             navigation, observe = self._vertical_navigation_controls()
             self._require_vertical_clearance(request.operator_confirmed)
+            configuration = store.get(rack_id)
             rack = self._navigation_rack_position(
-                store.get(rack_id),
+                configuration,
                 calculator,
                 position_id,
                 expected_revision=request.expected_revision,
             )
+            self._require_working_position(configuration, rack.coordinates, navigation)
             start, target = await self._plan_lower(navigation, rack.coordinates, observe)
             position = await self._execute_vertical_travel(
                 navigation, observe, start, target, rack_position=rack.coordinates
@@ -940,6 +1181,8 @@ class MachineController:
             )
 
     def _require_homing_authorization(self, axes: HomingAxes) -> HomingControl:
+        if self._check_tip_motion is not None:
+            self._check_tip_motion()
         if self.fault_code == ControlErrorCode.UNKNOWN_OUTCOME:
             raise ControlError(
                 ControlErrorCode.UNKNOWN_OUTCOME,

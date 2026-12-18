@@ -1,9 +1,30 @@
+from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.database import open_database
 from app.devices.safety import SafetyEvidence, Station, TravelLimits, ValidatedHardware
 from app.devices.status import AXES, DeviceStatus, Position
+from app.rack_database import RackRow
+
+
+@pytest.fixture(autouse=True)
+def isolate_database_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    url = str(URL.create("sqlite", database=(tmp_path / "racks.db").as_posix()))
+    monkeypatch.setenv("DATABASE_URL", url)
+    return url
+
+
+@pytest.fixture
+def rack_database(isolate_database_settings: str) -> Iterator[sessionmaker[Session]]:
+    with open_database(isolate_database_settings) as sessions:
+        with sessions.begin() as session:
+            RackRow.metadata.create_all(session.connection())
+        yield sessions
 
 
 @pytest.fixture

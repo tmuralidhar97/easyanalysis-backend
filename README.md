@@ -9,6 +9,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+python -m alembic upgrade head
 python -m pytest -q
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
@@ -31,7 +32,7 @@ $env:SIMULATION_COMMANDS_ENABLED = "true"
 | `HOMING_TIMEOUT_SECONDS` | `120` | Development timeout for the homing command and verification. Confirm the appropriate value on the installed system. |
 | `TELEMETRY_MAX_AGE_SECONDS` | `3` | Maximum age of a homing telemetry sample, measured from the start of its collection. |
 | `HOMING_INHIBIT_FILE` | `.p1-homing-unresolved` | Local marker for an unresolved live operation. Use a stable writable location for the same P1 across restarts. |
-| `P1_RACK_CONFIG_FILE` | `.p1-racks.json` | Local JSON file for rack configurations and references. Use the same path across restarts and an existing writable parent directory. |
+| `DATABASE_URL` | `sqlite:///./data/easyanalysis.db` | Local SQLite URL used by rack storage and Alembic. |
 | `MANUAL_JOG_ENABLED` | `false` | Opts into live manual jogging after commissioning. Also requires `MACHINE_CONTROL_ENABLED` and both validated jog speeds. |
 | `MANUAL_JOG_XY_SPEED_MM_S` / `MANUAL_JOG_Z_SPEED_MM_S` | Unset | Deployment-specific manual jog speeds. The backend accepts 0.1–100 mm/s for XY and 0.1–10 mm/s for Z. Validate the settings on the actual P1. |
 
@@ -127,7 +128,7 @@ The controller reserves the operation before reading telemetry. Homing can start
 
 Live completion requires Moonraker's successful script response, followed by fresh Klipper telemetry reporting the expected homed axes and an idle motion state. Telemetry polling can wait for motion to settle within the homing timeout. The backend submits each dispatched command once. A valid post-command observation with missing axes produces `failed`. A timeout, lost communication, or inconclusive post-command observation produces `unknown`. [Moonraker G-code API](https://moonraker.readthedocs.io/en/latest/external_api/printer/#run-a-gcode-command) · [Klipper status reference](https://www.klipper3d.org/Status_Reference.html#idle_timeout)
 
-The backend writes the live inhibit before submission and removes it after confirmed completion. After a failed or unknown live dispatch, an operator must reconcile the actual P1 state to determine whether the firmware is still executing, whether motion has stopped, and whether recovery is needed. With the backend stopped, the operator can clear the configured marker after documenting that reconciliation, then restart. An unknown simulated outcome latches a fault for the simulator's lifetime.
+The backend writes the live inhibit before submission and removes it after confirmed completion. After a failed or unknown live dispatch, an operator must reconcile the actual P1 state to determine whether the firmware is still executing, whether motion has stopped, and whether recovery is needed. Use **Review P1 Operation** in Rack Setup when rack navigation reports an unresolved operation. The live GET `/api/v1/devices/p1/operation-recovery` returns the pending operation ID and a fresh stationary position. POST the same operation ID and `operator_confirmed: true` only after inspecting the machine. Recovery issues no motion and does not change physical verification or pipette attachment. Outstanding tip transfers still require their own reconciliation procedure. When the API is unavailable, the operator can stop the backend and clear the configured marker after documenting the reconciliation, then restart. An unknown simulated outcome latches a fault for the simulator's lifetime.
 
 Run one backend process for P1. The operation lock, operation history, and idempotency keys are in memory. External clients such as Mainsail operate outside that lock. The marker survives a backend restart on the same storage. The existing `/status` contract is unchanged.
 
@@ -201,6 +202,20 @@ Use the read-only `GET /api/v1/devices/p1/racks/{rack_id}/positions/{position_id
 
 For transfers within the same pipette tip rack, supply `from_position_id` as a GET query parameter and include the same value in the POST body. The backend checks that current XYZ matches that saved source. It then lifts to 10 mm above the higher of the current, taught source, and taught destination heights, traverses, and lowers to the destination. Confirm the local path is clear for the installed tools and fixtures. Use a fresh preview and a new confirmation after a failed or stale request. Each segment must finish and pass telemetry checks before the next segment begins.
 
+### Supervised sample and cuvette approach
+
+- `POST /api/v1/devices/p1/racks/U/positions/{position_id}/approach` approaches an original sample bottle.
+- `POST /api/v1/devices/p1/racks/Q/positions/{position_id}/approach` approaches a destination cuvette.
+- `POST /api/v1/devices/p1/raise-to-safe-height` retracts vertically with `{"operator_confirmed":true}`. When the toolhead is at or above safe Z it stays at the observed height.
+
+Both approach endpoints accept `expected_revision` and `operator_confirmed: true` for the whole lift, traverse, and descent. They return the rack and position IDs, revision, mode, planned `target`, final reported `position`, travel Z, completion time, and `physically_verified: false`. Use the existing read-only `GET .../positions/{position_id}/move-to` for eligibility and target coordinates before asking for clearance. The generic `move-to` and `lower` paths apply the same working-height and attachment checks for U and Q. Move Above remains available for travel at clearance height.
+
+Teach U and Q with the installed pipette at the desired working heights. Physically validate the calculated working positions for each rack with the validated container setup. In `.env`, set `P1_SAMPLE_WORKING_HEIGHT_VERIFIED_REVISION` for U and `P1_CUVETTE_WORKING_HEIGHT_VERIFIED_REVISION` for Q to the corresponding verified rack revisions, then restart. Leave a setting unset until its rack has been checked. A rack revision change requires verification again. Working Z comes from the rack's taught geometry. If the current taught coordinates describe a different plane, teach the working positions before enabling approach.
+
+Live operation requires machine control, the existing rack navigation safe Z, XY and Z speeds, positioning tolerance, and a confirmed attached pipette from TU. In a separate simulation database, teach synthetic positions, configure their revisions, enable simulation commands and rack navigation, and set `P1_SIMULATED_WORKING_TIP_ATTACHED=true`. Simulation uses a synthetic attachment state for these approaches.
+
+After a motion command is acknowledged, the backend retries transient telemetry reads within its confirmation deadline. It waits for fresh, stationary telemetry at the expected position before proceeding and sends each motion command once. An unconfirmed movement stops the sequence and leaves the operation inhibit in place. The error reports the failed check when available. Follow the existing P1 recovery procedure before trying another command. Successful approach and retraction leave tip inventory unchanged.
+
 ### Capture toolhead coordinates for teaching
 
 `GET /api/v1/devices/p1/toolhead-position` returns a read-only sample in millimetres. A successful live response has this shape.
@@ -230,11 +245,13 @@ To verify on a connected P1, open `/docs` with the machine already fully homed a
 
 ### Verify in simulation
 
-Start Uvicorn using a separate rack file for the check.
+Start Uvicorn using a separate SQLite database for the check.
 
 ```powershell
 $env:DEVICE_MODE = "simulation"
-$env:P1_RACK_CONFIG_FILE = Join-Path $env:TEMP ("p1-racks-" + [guid]::NewGuid() + ".json")
+$simulationDatabase = Join-Path $env:TEMP ("p1-racks-" + [guid]::NewGuid() + ".db")
+$env:DATABASE_URL = "sqlite:///" + ($simulationDatabase -replace '\\', '/')
+python -m alembic upgrade head
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -246,6 +263,90 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ```json
 {"a1":{"x":10,"y":20,"z":30},"a2":{"x":13,"y":24,"z":31},"b1":{"x":2,"y":26,"z":28}}
+```
+
+## Rack database
+
+SQLite is the source of rack configuration, reference coordinates, teaching provenance, revisions, and verification status. The default database is `data/easyanalysis.db` relative to the backend working directory. Set `DATABASE_URL` in the environment or `.env` to select a different local SQLite file. The engine creates the parent directory as needed and enables foreign keys for every connection.
+
+Run these commands from the backend directory with the virtual environment activated. For an existing installation, stop the backend and back up the database before upgrading.
+
+```powershell
+python -m pip install -e ".[dev]"
+python -m alembic upgrade head
+python -m alembic current
+```
+
+Revision `0002_drop_rack_import_receipt` drops only the retired import receipt table. On a fresh database, start the backend after the upgrade to initialize the default racks. Keep the original JSON snapshot offline as `.p1-racks.json.bak`. If it is stored in the backend directory, verify its fingerprint with `certutil -hashfile .p1-racks.json.bak SHA256`. The app reads and writes rack configuration in SQLite.
+
+### P1 pipette tip inventory
+
+Revision `0003_tip_inventory` adds inventory for racks with type `pipette_tip`. Run `python -m alembic upgrade head` before using the endpoints.
+
+- `GET /api/v1/devices/p1/racks/{rack_id}/tip-inventory` returns the rack ID, `rack_revision`, its current `positions` in row order, and any recorded `out_of_bounds` positions. Each position includes `rack_id`, `position_id`, `status`, and `updated_at` in UTC. Positions with no inventory record show `unknown` with `updated_at: null`.
+- `PUT /api/v1/devices/p1/racks/{rack_id}/tip-inventory/{position_id}` returns the updated position. Send the action, the current rack revision, and confirmation after physically completing the change.
+
+```json
+{"action": "load", "expected_revision": 1, "operator_confirmed": true}
+```
+
+`load` confirms an available tip, `replace` confirms a fresh tip, and `remove` records an empty position. A used position requires replacement before it can become available. An in-use position, an active backend machine operation, or an outdated rack revision returns HTTP 409. Inventory updates issue no motion commands.
+
+Shrinking a rack retains previous inventory records and shows excluded records under `out_of_bounds`. Expanding the rack restores the last recorded state for those slots with its original timestamp. Slots with no record start as unknown. Simulation can view inventory and rejects inventory writes.
+
+### Supervised P1 tip pickup and return
+
+Run `python -m alembic upgrade head` before starting the backend. Revision `0004_tip_attachment` stores one P1 attachment or reserved TU slot. Use a single backend process for this P1 and keep the operation inhibit file in a stable location across restarts. External controllers remain outside the backend operation lock.
+
+Set `P1_TIP_TRANSFER_ENABLED=true` only after physically validating TU's pickup and return path, the navigation speeds, and the `EJECT_PIPETTE` macro. It shares live machine authorization, valid live TU references, navigation safe Z, XY and Z speeds, and tolerance. Pickup uses taught Z. Set `P1_TIP_RETURN_Z_OFFSET_MM` only if a validated return height differs from taught Z. The offset is added to taught Z and defaults to zero. The ejector macro must actuate the ejector with the toolhead stationary and finish its actuation before the script acknowledges completion.
+
+| Method and path (under `/api/v1/devices/p1`) | Request and result |
+| --- | --- |
+| `GET /tip-attachment` | Read the attachment's status, mode, original `position_id`, `rack_revision`, `operation`, `operation_id`, and last update time. |
+| `POST /racks/TU/positions/{position_id}/pick-up-tip` | Send `expected_revision` and `operator_confirmed: true` after inspecting path clearance. Requires an available slot and a confirmed empty toolhead. Returns `awaiting_confirmation` after retracting. |
+| `POST /return-tip` | Send the same fields. Return resolves the original slot from the confirmed attachment, ejects, then retracts. Returns `awaiting_confirmation`. |
+| `POST /tip-attachment/confirm` | Send `operation_id` and `successful` after physically checking attachment or release and seating. Success records `in_use` on pickup and `used` on return. A failed check records `unresolved` and makes the slot `unknown`. |
+| `POST /tip-attachment/reconcile` | Send `operator_confirmed: true`, `outcome` (`empty`, `attached`, or `returned`), and the outstanding `operation_id` when present. Inspect the machine and original slot first. An empty toolhead with uncertain slot contents leaves the slot `unknown`. |
+
+On first use the attachment state is `unknown`. Inspect the stationary machine and reconcile it to `empty` before pickup. Once pickup and return have both been validated on the physical machine, confirm an available TU slot via the inventory API, run pickup, verify attachment, and confirm the result. Run return, verify seating at the same slot, and confirm the result. Inspect the resulting inventory in `/docs` or with the inventory GET.
+
+If a transfer times out or is interrupted, inspect the attachment and the original slot before reconciling. The backend preserves the reservation, marks the affected inventory `unknown`, and requires reconciliation before further automatic transfer. The reconciliation endpoint checks that P1 is ready and stationary, clears only the inhibit belonging to that transfer, and issues no movement. If a different operation owns the inhibit, follow the existing reconciliation procedure for that operation.
+
+### Back up and recover
+
+Use the SQLite backup API to copy the database. Replace the source filename if you use a custom URL.
+
+```powershell
+@'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+
+backup = Path("data/easyanalysis.backup.db")
+with backup.open("xb"):
+    pass
+with (
+    closing(sqlite3.connect("file:data/easyanalysis.db?mode=ro", uri=True)) as source,
+    closing(sqlite3.connect(backup)) as destination,
+):
+    source.backup(destination)
+'@ | python -
+```
+
+To restore a database backup, stop the backend and copy the backup to a fresh filename. Setting the URL to the restored copy keeps the current database available for inspection.
+
+```powershell
+$restoredRackDatabase = "data/easyanalysis.restored.db"
+if (Test-Path -LiteralPath $restoredRackDatabase) { throw "Choose a fresh restore filename." }
+Copy-Item -LiteralPath "data/easyanalysis.backup.db" -Destination $restoredRackDatabase
+$env:DATABASE_URL = "sqlite:///./$restoredRackDatabase"
+python -m alembic upgrade head
+```
+
+Use that URL in `.env` before restarting. Keep regular SQLite backups to recover teaching and configuration changes made after cutover.
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 ## Checks

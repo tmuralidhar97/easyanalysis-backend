@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import Settings
+from app.database import open_database
 from app.devices.controller import MachineController, SimulatedExecutor
 from app.devices.errors import ControlError, ControlErrorCode
 from app.devices.homing import HomingControl, HomingInhibit, PhysicalSafetyCheck
@@ -21,6 +22,7 @@ from app.devices.moonraker import MoonrakerDevice
 from app.devices.navigation import RackNavigation
 from app.devices.racks import RackPositionCalculator, RackStore
 from app.devices.status import Device, DeviceStatus, SimulatedDevice
+from app.rack_database import create_rack_store
 from app.schemas.homing import (
     ControlErrorResponse,
     ControlStatus,
@@ -28,6 +30,8 @@ from app.schemas.homing import (
     HomeRequest,
     HomingAccepted,
     HomingOperation,
+    OperationReconciliation,
+    OperationReconciliationRequest,
 )
 from app.schemas.jog import JogAvailability, JogRequest, JogResult
 from app.schemas.navigation import (
@@ -51,8 +55,23 @@ from app.schemas.racks import (
     RackSettings,
     RackToolheadCapture,
 )
+from app.schemas.tips import (
+    TipAttachmentState,
+    TipInventoryPosition,
+    TipInventorySnapshot,
+    TipInventoryUpdate,
+    TipReconciliation,
+    TipTransferConfirmation,
+)
+from app.tip_inventory import TipInventory
+from app.tip_transfer import TipTransfer
 
 _P1_RACKS = "/api/v1/devices/p1/racks"
+_TIP_ATTACHMENT = "/api/v1/devices/p1/tip-attachment"
+_OPERATION_RECOVERY = "/api/v1/devices/p1/operation-recovery"
+_TIP_ERRORS: dict[int | str, dict[str, object]] = {
+    code: {"model": ControlErrorResponse} for code in (403, 404, 409, 422, 503)
+}
 _ERROR_STATUS = {
     ControlErrorCode.INVALID_COMMAND: 422,
     ControlErrorCode.OPERATION_NOT_FOUND: 404,
@@ -67,6 +86,7 @@ _ERROR_STATUS = {
     ControlErrorCode.INHIBIT_UNAVAILABLE: 503,
     ControlErrorCode.RACK_NOT_FOUND: 404,
     ControlErrorCode.RACK_STORAGE_UNAVAILABLE: 503,
+    ControlErrorCode.TIP_INVENTORY_UNAVAILABLE: 503,
 }
 
 
@@ -80,6 +100,10 @@ def create_app(
     xy_speed = config.rack_navigation_xy_speed_mm_s
     z_speed = config.rack_navigation_z_speed_mm_s
     tolerance = config.rack_navigation_tolerance_mm
+    working_height_revisions = {
+        "U": config.p1_sample_working_height_verified_revision,
+        "Q": config.p1_cuvette_working_height_verified_revision,
+    }
     navigation = None
     if (
         config.rack_navigation_enabled
@@ -91,8 +115,7 @@ def create_app(
         navigation = RackNavigation(safe_z, xy_speed, z_speed, tolerance)
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.racks = RackStore(config.p1_rack_config_file, mode=config.device_mode)
+    async def device_lifespan(app: FastAPI) -> AsyncIterator[None]:
         if config.device_mode == "simulation":
             device = SimulatedDevice()
             app.state.device = device
@@ -105,6 +128,8 @@ def create_app(
                 simulated_executor=executor,
                 homing_control=HomingControl(executor.home, config.homing_timeout_seconds),
                 rack_navigation=navigation,
+                working_height_revisions=working_height_revisions,
+                simulated_working_tip_attached=config.p1_simulated_working_tip_attached,
             )
             app.state.controller = controller
             try:
@@ -140,6 +165,9 @@ def create_app(
                     max_telemetry_age=max_telemetry_age,
                     teaching_observation=live_device.rack_teaching_status,
                     jog_control=jog_control,
+                    check_tip_motion=lambda: app.state.tip_transfer.require_motion_clear(),
+                    check_working_tip=lambda: app.state.tip_transfer.require_confirmed_attachment(),
+                    working_height_revisions=working_height_revisions,
                     rack_navigation=(
                         replace(
                             navigation,
@@ -167,6 +195,27 @@ def create_app(
                 finally:
                     await controller.close()
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        with open_database(config.database_url) as sessions:
+            app.state.racks = create_rack_store(sessions, mode=config.device_mode)
+            app.state.tip_inventory = TipInventory(sessions)
+            async with device_lifespan(app):
+                device = app.state.device
+                transfer = TipTransfer(
+                    sessions,
+                    app.state.controller,
+                    app.state.racks,
+                    rack_positions,
+                    mode=config.device_mode,
+                    enabled=config.p1_tip_transfer_enabled,
+                    return_z_offset_mm=config.p1_tip_return_z_offset_mm,
+                    eject=device.eject_pipette if isinstance(device, MoonrakerDevice) else None,
+                )
+                transfer.recover_interrupted()
+                app.state.tip_transfer = transfer
+                yield
+
     app = FastAPI(title="EasyAnalysis API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
@@ -190,7 +239,8 @@ def create_app(
         elif request.method == "PUT":
             error = exc.errors()[0]
             field = ".".join(map(str, error["loc"][1:])) or "body"
-            message = f"Invalid P1 rack payload at {field}. {error['msg']}."
+            payload = "tip inventory" if "/tip-inventory/" in request.url.path else "rack"
+            message = f"Invalid P1 {payload} payload at {field}. {error['msg']}."
         elif request.method == "POST":
             if request.url.path.endswith("/move-above"):
                 message = (
@@ -203,6 +253,20 @@ def create_app(
             elif request.url.path.endswith("/move-to"):
                 message = (
                     "Send expected_revision, operator_confirmed, and optional from_position_id."
+                )
+            elif request.url.path.endswith("/approach"):
+                message = "Send expected_revision and a boolean operator_confirmed for approach."
+            elif request.url.path.endswith(("/pick-up-tip", "/return-tip")):
+                message = (
+                    "Send expected_revision and a boolean operator_confirmed for tip transfer."
+                )
+            elif request.url.path == f"{_TIP_ATTACHMENT}/confirm":
+                message = "Send the operation_id and a boolean successful."
+            elif request.url.path == f"{_TIP_ATTACHMENT}/reconcile":
+                message = "Send the operation_id if present, the outcome, and operator_confirmed."
+            elif request.url.path == _OPERATION_RECOVERY:
+                message = (
+                    "Send the reviewed operation_id (or null) and a boolean operator_confirmed."
                 )
             elif request.url.path == "/api/v1/devices/p1/jog":
                 message = (
@@ -264,6 +328,26 @@ def create_app(
         controller: MachineController = request.app.state.controller
         return await controller.control_status()
 
+    @app.get(
+        _OPERATION_RECOVERY,
+        responses={code: {"model": ControlErrorResponse} for code in (403, 409, 503)},
+    )
+    async def review_p1_operation(request: Request, response: Response) -> OperationReconciliation:
+        response.headers["Cache-Control"] = "no-store"
+        controller: MachineController = request.app.state.controller
+        return await controller.review_operation()
+
+    @app.post(
+        _OPERATION_RECOVERY,
+        responses={code: {"model": ControlErrorResponse} for code in (403, 409, 422, 503)},
+    )
+    async def reconcile_p1_operation(
+        body: OperationReconciliationRequest, request: Request, response: Response
+    ) -> OperationReconciliation:
+        response.headers["Cache-Control"] = "no-store"
+        controller: MachineController = request.app.state.controller
+        return await controller.review_operation(body)
+
     @app.get("/api/v1/devices/p1/jog-status")
     async def jog_status(request: Request, response: Response) -> JogAvailability:
         response.headers["Cache-Control"] = "no-store"
@@ -310,6 +394,8 @@ def create_app(
         store: RackStore = request.app.state.racks
         controller: MachineController = request.app.state.controller
         async with controller.reserve_rack_operation():
+            transfer: TipTransfer = request.app.state.tip_transfer
+            transfer.require_slot_editable(rack_id)
             return store.update(rack_id, body)
 
     @app.put(f"{_P1_RACKS}/{{rack_id}}/references")
@@ -319,7 +405,67 @@ def create_app(
         store: RackStore = request.app.state.racks
         controller: MachineController = request.app.state.controller
         async with controller.reserve_rack_operation():
+            transfer: TipTransfer = request.app.state.tip_transfer
+            transfer.require_slot_editable(rack_id)
             return store.save_submission(rack_id, body)
+
+    @app.get(
+        f"{_P1_RACKS}/{{rack_id}}/tip-inventory",
+        responses={code: {"model": ControlErrorResponse} for code in (404, 422, 503)},
+    )
+    async def get_tip_inventory(
+        rack_id: str, request: Request, response: Response
+    ) -> TipInventorySnapshot:
+        response.headers["Cache-Control"] = "no-store"
+        inventory: TipInventory = request.app.state.tip_inventory
+        return inventory.list(rack_id)
+
+    @app.put(
+        f"{_P1_RACKS}/{{rack_id}}/tip-inventory/{{position_id}}",
+        responses=_TIP_ERRORS,
+    )
+    async def update_tip_inventory(
+        rack_id: str, position_id: str, body: TipInventoryUpdate, request: Request
+    ) -> TipInventoryPosition:
+        inventory: TipInventory = request.app.state.tip_inventory
+        controller: MachineController = request.app.state.controller
+        async with controller.reserve_rack_operation():
+            if config.device_mode != "live":
+                raise ControlError(
+                    ControlErrorCode.CONTROL_DISABLED,
+                    "Physical tip inventory is read-only in simulation.",
+                )
+            transfer: TipTransfer = request.app.state.tip_transfer
+            transfer.require_slot_editable(rack_id, position_id)
+            return inventory.update(rack_id, position_id, body)
+
+    @app.get(_TIP_ATTACHMENT, responses={503: {"model": ControlErrorResponse}})
+    async def get_tip_attachment(request: Request, response: Response) -> TipAttachmentState:
+        response.headers["Cache-Control"] = "no-store"
+        transfer: TipTransfer = request.app.state.tip_transfer
+        return transfer.state()
+
+    @app.post(f"{_P1_RACKS}/TU/positions/{{position_id}}/pick-up-tip", responses=_TIP_ERRORS)
+    async def pick_up_tip(
+        position_id: str, body: MoveAboveRequest, request: Request
+    ) -> TipAttachmentState:
+        transfer: TipTransfer = request.app.state.tip_transfer
+        return await transfer.pick_up_tip(position_id, body)
+
+    @app.post("/api/v1/devices/p1/return-tip", responses=_TIP_ERRORS)
+    async def return_tip(body: MoveAboveRequest, request: Request) -> TipAttachmentState:
+        transfer: TipTransfer = request.app.state.tip_transfer
+        return await transfer.return_tip(body)
+
+    @app.post(f"{_TIP_ATTACHMENT}/confirm", responses=_TIP_ERRORS)
+    async def confirm_tip(body: TipTransferConfirmation, request: Request) -> TipAttachmentState:
+        transfer: TipTransfer = request.app.state.tip_transfer
+        return await transfer.confirm(body)
+
+    @app.post(f"{_TIP_ATTACHMENT}/reconcile", responses=_TIP_ERRORS)
+    async def reconcile_tip(body: TipReconciliation, request: Request) -> TipAttachmentState:
+        transfer: TipTransfer = request.app.state.tip_transfer
+        return await transfer.reconcile(body)
 
     @app.get(f"{_P1_RACKS}/{{rack_id}}/positions")
     async def list_rack_positions(
@@ -451,7 +597,30 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         store: RackStore = request.app.state.racks
         controller: MachineController = request.app.state.controller
-        return await controller.move_to_position(store, rack_positions, rack_id, position_id, body)
+        return await controller.move_to_position(
+            store,
+            rack_positions,
+            rack_id,
+            position_id,
+            body,
+            from_position_id=body.from_position_id,
+        )
+
+    @app.post(f"{_P1_RACKS}/U/positions/{{position_id}}/approach", responses=_TIP_ERRORS)
+    async def move_to_sample(
+        position_id: str, body: LowerToPositionRequest, request: Request
+    ) -> MoveToPositionResult:
+        store: RackStore = request.app.state.racks
+        controller: MachineController = request.app.state.controller
+        return await controller.move_to_sample(store, rack_positions, position_id, body)
+
+    @app.post(f"{_P1_RACKS}/Q/positions/{{position_id}}/approach", responses=_TIP_ERRORS)
+    async def move_to_cuvette(
+        position_id: str, body: LowerToPositionRequest, request: Request
+    ) -> MoveToPositionResult:
+        store: RackStore = request.app.state.racks
+        controller: MachineController = request.app.state.controller
+        return await controller.move_to_cuvette(store, rack_positions, position_id, body)
 
     return app
 

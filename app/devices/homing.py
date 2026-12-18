@@ -77,3 +77,31 @@ class HomingInhibit:
             raise ControlError(
                 ControlErrorCode.INHIBIT_UNAVAILABLE, "Could not clear the P1 homing inhibit."
             ) from None
+
+    def pending_operation_id(self) -> UUID | None:
+        try:
+            return UUID(self._path.read_text(encoding="ascii").strip())
+        except FileNotFoundError:
+            self.require_clear(action="operation reconciliation")
+            return None
+        except (OSError, ValueError):
+            raise ControlError(
+                ControlErrorCode.INHIBIT_UNAVAILABLE, "Could not read the P1 operation inhibit."
+            ) from None
+
+    def reconcile_tip_transfer(self, operation_id: UUID | None) -> None:
+        try:
+            owner = self._path.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            self.require_clear(action="pipette reconciliation")
+            return
+        except (OSError, UnicodeError):
+            raise ControlError(
+                ControlErrorCode.INHIBIT_UNAVAILABLE, "Could not read the P1 operation inhibit."
+            ) from None
+        if operation_id is None or owner != str(operation_id):
+            raise ControlError(
+                ControlErrorCode.UNKNOWN_OUTCOME,
+                "The P1 inhibit belongs to another operation. Reconcile that operation first.",
+            )
+        self.clear_after_completion()
