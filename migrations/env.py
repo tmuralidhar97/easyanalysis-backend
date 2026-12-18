@@ -1,6 +1,6 @@
 from alembic import context
 
-from app import tip_transfer  # noqa: F401 - register attachment, inventory and rack models
+from app import automation  # noqa: F401 - register automation and its rack and tip models
 from app.config import Settings
 from app.database import Base, create_database_engine, sqlite_url
 

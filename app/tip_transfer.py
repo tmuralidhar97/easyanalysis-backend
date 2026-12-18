@@ -59,9 +59,9 @@ class TipAttachmentRow(Base):
     operation_id: Mapped[UUID | None]
     updated_at: Mapped[datetime]
 
-    def as_state(self) -> TipAttachmentState:
+    def as_state(self, mode: RackTeachingMode) -> TipAttachmentState:
         return TipAttachmentState(
-            mode="live",
+            mode=mode,
             status=self.status,
             position_id=self.position_id,
             rack_revision=self.rack_revision,
@@ -87,6 +87,7 @@ class TipTransfer:
         enabled: bool,
         return_z_offset_mm: float,
         eject: Callable[[], Awaitable[None]] | None,
+        isolated_simulation: bool = False,
     ) -> None:
         self._sessions = sessions
         self._controller = controller
@@ -96,6 +97,7 @@ class TipTransfer:
         self._enabled = enabled
         self._return_z_offset_mm = return_z_offset_mm
         self._eject = eject
+        self._isolated_simulation = isolated_simulation
 
     @contextmanager
     def _transaction(self) -> Iterator[Session]:
@@ -109,11 +111,11 @@ class TipTransfer:
             ) from None
 
     def state(self) -> TipAttachmentState:
-        if self._mode == "live":
+        if self._mode == "live" or self._isolated_simulation:
             with self._transaction() as session:
                 row = session.get(TipAttachmentRow, 1)
                 if row is not None:
-                    return row.as_state()
+                    return row.as_state(self._mode)
         return TipAttachmentState(mode=self._mode, status="unknown")
 
     def require_slot_editable(self, rack_id: str, position_id: str | None = None) -> None:
@@ -159,7 +161,7 @@ class TipTransfer:
     def _mark_unresolved(self, session: Session, row: TipAttachmentRow) -> TipAttachmentState:
         self._set_inventory(session, row, "unknown")
         row.status = "unresolved"
-        return row.as_state()
+        return row.as_state(self._mode)
 
     def recover_interrupted(self) -> None:
         if self._mode == "live":
@@ -169,7 +171,7 @@ class TipTransfer:
                     self._mark_unresolved(session, row)
 
     def _require_live(self) -> None:
-        if self._mode != "live":
+        if self._mode != "live" and not self._isolated_simulation:
             raise ControlError(
                 ControlErrorCode.CONTROL_DISABLED,
                 "Physical tip inventory is read-only in simulation.",
@@ -214,15 +216,23 @@ class TipTransfer:
     async def return_tip(self, request: MoveAboveRequest) -> TipAttachmentState:
         return await self._transfer("return", request)
 
-    async def _transfer(
-        self, operation: TipOperation, request: MoveAboveRequest, *, position_id: str | None = None
-    ) -> TipAttachmentState:
+    def _require_enabled(self) -> None:
         self._require_live()
         if not self._enabled or self._eject is None:
             raise ControlError(
                 ControlErrorCode.CONTROL_DISABLED,
                 "P1 tip transfer requires P1_TIP_TRANSFER_ENABLED.",
             )
+
+    def validate_pickup(self, position_id: str, revision: int) -> None:
+        self._require_enabled()
+        with self._transaction() as session:
+            self._require_transfer_ready(session, "pickup", position_id, revision)
+
+    async def _transfer(
+        self, operation: TipOperation, request: MoveAboveRequest, *, position_id: str | None = None
+    ) -> TipAttachmentState:
+        self._require_enabled()
         async with self._controller.reserve_rack_operation():
             if position_id is None:
                 position_id = self.state().position_id
@@ -267,7 +277,7 @@ class TipTransfer:
                     row = self._require_operation(session, operation_id, "moving")
                     row.status = "awaiting_confirmation"
                     row.updated_at = now().replace(tzinfo=None)
-                    return row.as_state()
+                    return row.as_state(self._mode)
             except (Exception, asyncio.CancelledError):
                 if intent_written:
                     try:
@@ -307,7 +317,7 @@ class TipTransfer:
         row.operation = None
         row.operation_id = None
         row.updated_at = now().replace(tzinfo=None)
-        return row.as_state()
+        return row.as_state(self._mode)
 
     async def confirm(self, request: TipTransferConfirmation) -> TipAttachmentState:
         self._require_live()

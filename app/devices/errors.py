@@ -26,9 +26,15 @@ class ControlErrorCode(StrEnum):
     TIP_INVENTORY_CONFLICT = "tip_inventory_conflict"
     TIP_INVENTORY_UNAVAILABLE = "tip_inventory_unavailable"
     TIP_ATTACHMENT_CONFLICT = "tip_attachment_conflict"
+    AUTOMATION_CONFLICT = "automation_conflict"
+    AUTOMATION_STORAGE_UNAVAILABLE = "automation_storage_unavailable"
 
 
 class ControlError(Exception):
     def __init__(self, code: ControlErrorCode, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class MotionStopRequested(Exception):
+    """An automation stop was observed at a verified command boundary."""

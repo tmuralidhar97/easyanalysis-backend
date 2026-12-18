@@ -17,3 +17,4 @@ class JogControl:
     submit: Callable[[Axis, float, float], Awaitable[None]]
     xy_speed: float
     z_speed: float
+    safe_z: float | None = None

@@ -9,7 +9,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from app.devices.commands import Command, HomingAxes, Stop
-from app.devices.errors import ControlError, ControlErrorCode
+from app.devices.errors import ControlError, ControlErrorCode, MotionStopRequested
 from app.devices.homing import HomingControl, HomingObservation
 from app.devices.jog import JogControl, JogObservation
 from app.devices.navigation import PIPETTE_TRANSFER_CLEARANCE_MM, PositionTravel, RackNavigation
@@ -69,6 +69,7 @@ class MachineController:
         teaching_observation: Callable[[], Awaitable[HomingObservation]] | None = None,
         jog_control: JogControl | None = None,
         rack_navigation: RackNavigation | None = None,
+        low_clearance_maintenance: bool = False,
         check_tip_motion: Callable[[], None] | None = None,
         working_height_revisions: Mapping[str, int | None] | None = None,
         check_working_tip: Callable[[], None] | None = None,
@@ -85,6 +86,7 @@ class MachineController:
         self._teaching_observation = teaching_observation
         self._jog_control = jog_control
         self._rack_navigation = rack_navigation
+        self._low_clearance_maintenance = low_clearance_maintenance
         self._check_tip_motion = check_tip_motion
         self._working_height_revisions = working_height_revisions or {}
         self._check_working_tip = check_working_tip
@@ -92,6 +94,9 @@ class MachineController:
         self._clock = clock
         self._tracker = MachineStateTracker()
         self._operation_lock = asyncio.Lock()
+        self._automation_owner: asyncio.Task[object] | None = None
+        self._automation_checkpoint: Callable[[], None] | None = None
+        self._automation_check_attachment: Callable[[], None] | None = None
         self._fault_code: ControlErrorCode | None = None
         self._homing_task: asyncio.Task[None] | None = None
         self._operations: dict[UUID, HomingOperation] = {}
@@ -127,11 +132,38 @@ class MachineController:
                 ControlErrorCode.CONCURRENT_OPERATION, "P1 is handling an operation."
             )
 
+    def _owns_automation(self) -> bool:
+        return (
+            self._automation_owner is not None and asyncio.current_task() is self._automation_owner
+        )
+
     @asynccontextmanager
     async def reserve_rack_operation(self) -> AsyncIterator[None]:
+        if self._owns_automation():
+            yield
+            return
         self._require_operation_slot()
         async with self._operation_lock:
             yield
+
+    @asynccontextmanager
+    async def reserve_automation(
+        self, checkpoint: Callable[[], None], check_attachment: Callable[[], None]
+    ) -> AsyncIterator[None]:
+        async with self.reserve_rack_operation():
+            self._automation_owner = asyncio.current_task()
+            self._automation_checkpoint = checkpoint
+            self._automation_check_attachment = check_attachment
+            try:
+                yield
+            finally:
+                self._automation_owner = None
+                self._automation_checkpoint = None
+                self._automation_check_attachment = None
+
+    def _motion_checkpoint(self) -> None:
+        if self._automation_checkpoint is not None:
+            self._automation_checkpoint()
 
     def _require_jog_authorization(self) -> None:
         self._require_motion_authorization(
@@ -258,6 +290,19 @@ class MachineController:
             executor = self._simulated_executor if self._mode == "simulation" else None
             if control is None and executor is None:
                 raise ControlError(ControlErrorCode.CONTROL_DISABLED, "P1 jogging is unavailable.")
+            minimum_z = None
+            if (
+                control is not None
+                and not self._low_clearance_maintenance
+                and (request.axis != "z" or request.distance < 0)
+            ):
+                minimum_z = control.safe_z
+                if minimum_z is None or min(start.z, target.z) < minimum_z:
+                    raise ControlError(
+                        ControlErrorCode.UNSAFE_CONDITIONS,
+                        "This jog requires a configured safe Z and a path at or above it. "
+                        "Use Z+ to retract or enable supervised low-clearance maintenance.",
+                    )
             async with self._track_movement("jog"):
                 self._jogs[idempotency_key] = (request, None)
                 if control is not None:
@@ -265,7 +310,9 @@ class MachineController:
                     await control.submit(request.axis, request.distance, speed)
                 elif executor is not None:
                     await executor(OperationPlan(target=target))
-                position, _ = await self._confirm_motion(target, self._read_jog, tolerance=0.02)
+                position, _ = await self._confirm_motion(
+                    target, self._read_jog, tolerance=0.02, minimum_z=minimum_z
+                )
             result = JogResult(mode=self._mode, position=position)
             self._jogs[idempotency_key] = (request, result)
             return result
@@ -279,9 +326,16 @@ class MachineController:
         if inhibit is not None:
             inhibit.arm(operation_id or uuid4())
         try:
-            yield
+            try:
+                yield
+            except MotionStopRequested:
+                if inhibit is not None:
+                    inhibit.clear_after_completion()
+                raise
             if inhibit is not None:
                 inhibit.clear_after_completion()
+        except MotionStopRequested:
+            raise
         except asyncio.CancelledError:
             self._record_unknown_outcome()
             raise
@@ -389,11 +443,21 @@ class MachineController:
         return calculator.calculate(rack, position_id)
 
     def _require_working_position(
-        self, rack: RackConfiguration, target: Position, navigation: RackNavigation
+        self,
+        rack: RackConfiguration,
+        target: Position,
+        navigation: RackNavigation,
+        *,
+        require_attachment: bool = True,
     ) -> None:
         rack_type = {"U": "original_sample", "Q": "cuvette"}.get(rack.rack_id)
         if rack_type is None:
             return
+        if self._low_clearance_maintenance:
+            raise ControlError(
+                ControlErrorCode.CONTROL_DISABLED,
+                "U and Q working descents are disabled during low-clearance maintenance.",
+            )
         if rack.rack_type != rack_type:
             raise ControlError(
                 ControlErrorCode.INVALID_COMMAND, f"Rack {rack.rack_id} must have type {rack_type}."
@@ -408,6 +472,11 @@ class MachineController:
                 ControlErrorCode.UNSAFE_CONDITIONS,
                 "The working height must be below safe travel Z by more than the positioning tolerance.",
             )
+        if not require_attachment:
+            return
+        if self._owns_automation() and self._automation_check_attachment is not None:
+            self._automation_check_attachment()
+            return
         if self._mode == "simulation":
             if not self._simulated_working_tip_attached:
                 raise ControlError(
@@ -693,7 +762,16 @@ class MachineController:
     ) -> PositionTravel:
         before = await observe()
         start = self._validate_motion(before)
-        limits = before.limits
+        return self._position_travel(navigation, destination, source, start, before.limits)
+
+    def _position_travel(
+        self,
+        navigation: RackNavigation,
+        destination: Position,
+        source: Position | None,
+        start: Position,
+        limits: TravelLimits | None,
+    ) -> PositionTravel:
         navigation.vertical_target(start, start.z, limits)
         clearance = navigation
         if source is not None:
@@ -714,6 +792,53 @@ class MachineController:
         raised, traverse = clearance.travel_targets(start, destination, limits)
         final = self._lower_target(clearance, traverse, destination, limits)
         return PositionTravel(start, raised, traverse, final)
+
+    async def preflight_dry_run(
+        self,
+        store: RackStore,
+        calculator: RackPositionCalculator,
+        selections: Mapping[str, tuple[str, int]],
+        *,
+        return_z_offset_mm: float,
+    ) -> dict[str, str]:
+        navigation, observe = self._vertical_navigation_controls()
+        observation = await observe()
+        start = self._validate_motion(observation)
+        canonical = {}
+        tip = None
+        for rack_id in ("TU", "U", "Q"):
+            position_id, revision = selections[rack_id]
+            rack = store.get(rack_id)
+            if rack_id == "TU" and rack.rack_type != "pipette_tip":
+                raise ControlError(
+                    ControlErrorCode.INVALID_COMMAND, "TU must be a pipette tip rack."
+                )
+            if self._mode == "simulation" and rack.reference_mode != "simulation":
+                raise ControlError(
+                    ControlErrorCode.RACK_UNTAUGHT, "Teach dry-run racks in simulation."
+                )
+            point = self._navigation_rack_position(
+                rack, calculator, position_id, expected_revision=revision
+            )
+            target = point.coordinates
+            if rack_id == "TU":
+                tip = target
+                self._tip_height(navigation, tip, 0)
+            else:
+                self._require_working_position(rack, target, navigation, require_attachment=False)
+            travel = self._position_travel(navigation, target, None, start, observation.limits)
+            start = navigation.vertical_target(travel.final, navigation.safe_z, observation.limits)
+            canonical[rack_id] = point.position_id
+        assert tip is not None
+        returned = self._position_travel(
+            navigation,
+            self._tip_height(navigation, tip, return_z_offset_mm),
+            None,
+            start,
+            observation.limits,
+        )
+        navigation.vertical_target(returned.final, navigation.safe_z, observation.limits)
+        return canonical
 
     async def move_to_position(
         self,
@@ -819,7 +944,7 @@ class MachineController:
         eject: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         # The transfer service holds the P1 operation lock for preflight, motion and persistence.
-        if self._mode != "live":
+        if self._mode != "live" and not self._owns_automation():
             raise ControlError(ControlErrorCode.CONTROL_DISABLED, "Tip transfer requires live P1.")
         if not request.operator_confirmed:
             raise ControlError(
@@ -832,23 +957,14 @@ class MachineController:
         calculated = self._navigation_rack_position(
             rack, calculator, position_id, expected_revision=request.expected_revision
         )
-        xyz = calculated.coordinates
-        target_z = xyz.z + return_z_offset_mm
-        if not isfinite(target_z):
-            raise ControlError(
-                ControlErrorCode.UNSAFE_CONDITIONS, "The tip height is out of range."
-            )
-        if navigation.safe_z - target_z <= navigation.tolerance:
-            raise ControlError(
-                ControlErrorCode.UNSAFE_CONDITIONS,
-                "The tip height must be below safe travel Z by more than the positioning tolerance.",
-            )
-        target = Position(x=xyz.x, y=xyz.y, z=target_z)
+        target = self._tip_height(navigation, calculated.coordinates, return_z_offset_mm)
         travel = await self._plan_position_travel(navigation, target, None, observe)
+        self._motion_checkpoint()
         operation_id = record_intent()
         async with self._track_movement("tip transfer", operation_id=operation_id):
             lowered, _ = await self._travel_and_lower(navigation, observe, travel, target)
             if eject is not None:
+                self._motion_checkpoint()
                 await eject()
             current, limits = await self._confirm_motion(
                 lowered, observe, tolerance=navigation.tolerance
@@ -862,6 +978,20 @@ class MachineController:
                 minimum_z=navigation.safe_z,
                 rack_position=target,
             )
+
+    @staticmethod
+    def _tip_height(navigation: RackNavigation, xyz: Position, offset: float) -> Position:
+        target_z = xyz.z + offset
+        if not isfinite(target_z):
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS, "The tip height is out of range."
+            )
+        if navigation.safe_z - target_z <= navigation.tolerance:
+            raise ControlError(
+                ControlErrorCode.UNSAFE_CONDITIONS,
+                "The tip height must be below safe travel Z by more than the positioning tolerance.",
+            )
+        return Position(x=xyz.x, y=xyz.y, z=target_z)
 
     async def review_operation(
         self, confirmation: OperationReconciliationRequest | None = None
@@ -1095,6 +1225,7 @@ class MachineController:
         minimum_z: float | None = None,
         rack_position: Position | None = None,
     ) -> Position:
+        self._motion_checkpoint()
         if self._mode == "live" and navigation.submit_vertical is not None:
             await navigation.submit_vertical(target.z - start.z, navigation.z_speed)
         elif self._mode == "simulation" and self._simulated_executor is not None:
@@ -1118,6 +1249,7 @@ class MachineController:
     async def _travel_segment(
         self, navigation: RackNavigation, start: Position, target: Position, speed: float
     ) -> None:
+        self._motion_checkpoint()
         if self._mode == "live" and navigation.submit is not None:
             await navigation.submit(
                 Position(x=target.x - start.x, y=target.y - start.y, z=target.z - start.z),

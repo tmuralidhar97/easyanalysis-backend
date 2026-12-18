@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     simulation_commands_enabled: bool = False
     machine_control_enabled: bool = False
     manual_jog_enabled: bool = False
+    p1_low_clearance_maintenance_enabled: bool = False
     manual_jog_xy_speed_mm_s: float | None = Field(default=None, ge=0.1, le=100)
     manual_jog_z_speed_mm_s: float | None = Field(default=None, ge=0.1, le=10)
     rack_navigation_enabled: bool = False

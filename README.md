@@ -130,7 +130,17 @@ Live completion requires Moonraker's successful script response, followed by fre
 
 The backend writes the live inhibit before submission and removes it after confirmed completion. After a failed or unknown live dispatch, an operator must reconcile the actual P1 state to determine whether the firmware is still executing, whether motion has stopped, and whether recovery is needed. Use **Review P1 Operation** in Rack Setup when rack navigation reports an unresolved operation. The live GET `/api/v1/devices/p1/operation-recovery` returns the pending operation ID and a fresh stationary position. POST the same operation ID and `operator_confirmed: true` only after inspecting the machine. Recovery issues no motion and does not change physical verification or pipette attachment. Outstanding tip transfers still require their own reconciliation procedure. When the API is unavailable, the operator can stop the backend and clear the configured marker after documenting the reconciliation, then restart. An unknown simulated outcome latches a fault for the simulator's lifetime.
 
-Run one backend process for P1. The operation lock, operation history, and idempotency keys are in memory. External clients such as Mainsail operate outside that lock. The marker survives a backend restart on the same storage. The existing `/status` contract is unchanged.
+### Live deployment
+
+Run one live backend on one host for each P1. Start it with one Uvicorn worker and reload disabled.
+
+```powershell
+python -m uvicorn app.main:app --workers 1 --host 127.0.0.1 --port 8000
+```
+
+Set `HOMING_INHIBIT_FILE` to an absolute path on a writable local volume and use that same path for every attempted launch targeting this P1. Keep the same SQLite database. The backend holds an OS file lock beside the marker for its entire live lifetime. A second live backend using that path fails startup. Leave the ownership file in place between runs. Its presence is separate from the recovery marker, and the OS releases its lock when the process exits.
+
+The asyncio operation lock, operation history, and idempotency keys are scoped to one process. A different path, a separate machine, or direct Moonraker access bypasses the local ownership check. Keep live access to one control backend and stop competing controls such as Mainsail jogs or macros during a backend operation. The recovery marker survives a restart. The existing `/status` contract is unchanged.
 
 ## P1 manual jogging
 
@@ -203,6 +213,16 @@ Use the read-only `GET /api/v1/devices/p1/racks/{rack_id}/positions/{position_id
 For transfers within the same pipette tip rack, supply `from_position_id` as a GET query parameter and include the same value in the POST body. The backend checks that current XYZ matches that saved source. It then lifts to 10 mm above the higher of the current, taught source, and taught destination heights, traverses, and lowers to the destination. Confirm the local path is clear for the installed tools and fixtures. Use a fresh preview and a new confirmation after a failed or stale request. Each segment must finish and pass telemetry checks before the next segment begins.
 
 ### Supervised sample and cuvette approach
+
+| Action | Use and checks |
+| --- | --- |
+| U and Q `approach`, `move-to`, or `lower` | Working-position movement. All three require the current rack revision, live teaching, verified working heights for that revision, a confirmed attached tip, and operator path clearance. |
+| `move-above` | Supervised clearance travel. Requires current taught revision and operator path clearance. Maintains safe Z throughout horizontal travel. |
+| `jog` | Supervised manual positioning. Checks telemetry, machine limits, the coordinate frame, and explicit path clearance. In normal live mode, horizontal and descending jogs require a configured safe Z and stay at or above it. Upward Z remains available within validated limits. |
+| `raise-to-safe-height` | Supervised vertical retraction with path confirmation. |
+| `operation-recovery` | Operator review and acknowledgement of uncertain motion. Issues no movement. |
+
+For teaching that requires low-clearance jogging, stop the live backend and set `P1_LOW_CLEARANCE_MAINTENANCE_ENABLED=true` before restarting. Inspect each jog path in person, use the existing rack teaching capture, and retract the toolhead after teaching. U and Q working descents are disabled throughout this mode. Turn the setting off and restart before using those positions for work. If motion is uncertain, use the appropriate recovery procedure before jogging. The backend checks the reported position, machine limits, and the configured clearance plane. The operator checks clearance around the actual pipette, racks, and fixtures.
 
 - `POST /api/v1/devices/p1/racks/U/positions/{position_id}/approach` approaches an original sample bottle.
 - `POST /api/v1/devices/p1/racks/Q/positions/{position_id}/approach` approaches a destination cuvette.
@@ -311,6 +331,32 @@ Set `P1_TIP_TRANSFER_ENABLED=true` only after physically validating TU's pickup 
 On first use the attachment state is `unknown`. Inspect the stationary machine and reconcile it to `empty` before pickup. Once pickup and return have both been validated on the physical machine, confirm an available TU slot via the inventory API, run pickup, verify attachment, and confirm the result. Run return, verify seating at the same slot, and confirm the result. Inspect the resulting inventory in `/docs` or with the inventory GET.
 
 If a transfer times out or is interrupted, inspect the attachment and the original slot before reconciling. The backend preserves the reservation, marks the affected inventory `unknown`, and requires reconciliation before further automatic transfer. The reconciliation endpoint checks that P1 is ready and stationary, clears only the inhibit belonging to that transfer, and issues no movement. If a different operation owns the inhibit, follow the existing reconciliation procedure for that operation.
+
+### Supervised P1 automation dry run
+
+Run `python -m alembic upgrade head` before starting the backend. Migration `0005_p1_automation_journal` records the latest run for each operating mode. It preserves the rack, reference, inventory, and attachment tables.
+
+The backend validates TU, U, and Q before pickup. It then reserves P1 through pickup and attachment confirmation, sample approach and retraction, cuvette approach and retraction, and return and seating confirmation. Aspiration and dispensing appear in `skipped_steps`. A failure stops subsequent commands. An interrupted run is recorded as unresolved on restart and requires the existing recovery procedure before further motion when the motion or tip outcome is uncertain.
+
+Live operation uses the existing controls, safe Z, approved U/Q working revisions, and `P1_TIP_TRANSFER_ENABLED`. Start with a confirmed empty toolhead and an available TU slot. Disable low-clearance maintenance before starting. Simulation uses simulated teaching and homing, the configured synthetic working revisions, and an isolated synthetic tip at the chosen TU slot. It uses the two confirmation stages without modifying live tip inventory or invoking Moonraker.
+
+| Method and path (under `/api/v1/devices/p1`) | Contract |
+| --- | --- |
+| `POST /automation` | Accepts the three positions, revisions and operator clearance. Returns HTTP 202 after preflight or a validation error before motion. |
+| `GET /automation` | Returns the current or most recent run in this mode, or null before the first run. Poll for step, completion, skipped steps, confirmation, and errors. |
+| `POST /automation/{run_id}/confirm` | When `waiting_for_confirmation` is true, use `confirmation_operation_id` as `operation_id` and send `successful` after physically inspecting the outcome. Returns HTTP 202. |
+| `POST /automation/{run_id}/stop` | Requests a stop before the next command. Returns HTTP 202 with `stop_requested` and `motion_may_be_active`. Keep polling until the worker reaches a terminal state. |
+
+```json
+{
+  "tu": {"position_id": "A1", "expected_revision": 2},
+  "u": {"position_id": "A2", "expected_revision": 2},
+  "q": {"position_id": "B2", "expected_revision": 2},
+  "operator_confirmed": true
+}
+```
+
+The stop request does not interrupt a submitted Klipper command. `motion_may_be_active` means a movement stage is still executing or the backend has not established its outcome. An unconfirmed pickup or return stays available in the existing tip inspection and reconciliation workflow once the run releases the operation lock. During a run, send confirmations through the automation endpoint so the machine stays reserved. Start a new run explicitly after recovery.
 
 ### Back up and recover
 

@@ -19,6 +19,11 @@ def isolate_database_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     return url
 
 
+@pytest.fixture(autouse=True)
+def isolate_p1_inhibit_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOMING_INHIBIT_FILE", str(tmp_path / "p1-operation"))
+
+
 @pytest.fixture
 def rack_database(isolate_database_settings: str) -> Iterator[sessionmaker[Session]]:
     with open_database(isolate_database_settings) as sessions:

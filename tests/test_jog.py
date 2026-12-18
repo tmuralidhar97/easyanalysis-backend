@@ -1,5 +1,7 @@
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ def settings(tmp_path: Path) -> Settings:
         manual_jog_enabled=True,
         manual_jog_xy_speed_mm_s=4,
         manual_jog_z_speed_mm_s=1,
+        rack_navigation_safe_z_mm=10,
         homing_inhibit_file=tmp_path / "p1-operation",
     )
 
@@ -36,6 +39,8 @@ class MockJogPrinter:
     def __init__(self) -> None:
         self.scripts: list[str] = []
         self.x = 10.0
+        self.z = 10.0
+        self.mesh: list[list[float]] = [[]]
         self.axes = "xyz"
         self.job = "standby"
         self.fail_dispatch = False
@@ -45,9 +50,14 @@ class MockJogPrinter:
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             assert request.url.path == "/printer/gcode/script"
-            self.scripts.append(json.loads(request.content)["script"])
+            script = json.loads(request.content)["script"]
+            self.scripts.append(script)
             if self.apply_move:
-                self.x += 1
+                delta = script.splitlines()[3].split()[1]
+                if delta.startswith("Z"):
+                    self.z += float(delta[1:])
+                else:
+                    self.x += float(delta[1:])
             if self.fail_dispatch:
                 raise httpx.ReadTimeout("Lost response", request=request)
             return httpx.Response(200, json={"result": "ok"})
@@ -64,7 +74,7 @@ class MockJogPrinter:
                         "webhooks": {"state": "ready"},
                         "toolhead": {
                             "homed_axes": self.axes,
-                            "position": [self.x, 10, 10],
+                            "position": [self.x, 10, self.z],
                             "print_time": 10,
                             "estimated_print_time": 11,
                             "axis_minimum": [0, 0, 0],
@@ -73,6 +83,9 @@ class MockJogPrinter:
                         "print_stats": {"state": self.job},
                         "idle_timeout": {"state": self.idle},
                         "motion_report": {"live_velocity": 0},
+                        "gcode_move": {"position": [self.x, 10, self.z]},
+                        "configfile": {"settings": {}},
+                        "bed_mesh": {"mesh_matrix": self.mesh},
                     },
                 }
             },
@@ -149,6 +162,75 @@ def test_live_requires_explicit_enablement(settings: Settings, printer: MockJogP
         assert client.get(f"{BASE}/jog-status").json()["allowed"] is False
         assert client.post(f"{BASE}/jog", json=BODY, headers=KEY).status_code == 403
     assert not printer.scripts
+
+
+@pytest.mark.parametrize(
+    ("safe_z", "start_z", "request_body"),
+    [(None, 10, BODY), (10, 9.9, BODY), (10, 10.5, {**BODY, "axis": "z", "direction": "negative"})],
+)
+def test_normal_jog_cannot_enter_or_traverse_below_safe_height(
+    settings: Settings,
+    printer: MockJogPrinter,
+    safe_z: float | None,
+    start_z: float,
+    request_body: dict[str, object],
+) -> None:
+    config = settings.model_copy(update={"rack_navigation_safe_z_mm": safe_z})
+    printer.z = start_z
+    with TestClient(create_app(config)) as client:
+        rejected = client.post(f"{BASE}/jog", json=request_body, headers=KEY)
+        assert rejected.status_code == 403
+        assert rejected.json()["detail"]["code"] == "unsafe_conditions"
+        assert not printer.scripts
+        upward = client.post(f"{BASE}/jog", json={**BODY, "axis": "z"}, headers=KEY)
+        assert upward.status_code == 200
+        assert upward.json()["position"]["z"] == pytest.approx(start_z + 1)
+
+
+def test_explicit_maintenance_allows_supervised_low_clearance_jog(
+    settings: Settings, printer: MockJogPrinter
+) -> None:
+    config = settings.model_copy(update={"p1_low_clearance_maintenance_enabled": True})
+    printer.z = 9
+    with TestClient(create_app(config)) as client:
+        assert client.post(f"{BASE}/jog", json=BODY, headers=KEY).status_code == 200
+        assert len(printer.scripts) == 1
+
+
+def test_live_jog_rejects_coordinate_compensation(
+    settings: Settings, printer: MockJogPrinter
+) -> None:
+    printer.mesh = [[0]]
+    with TestClient(create_app(settings)) as client:
+        response = client.post(f"{BASE}/jog", json=BODY, headers=KEY)
+        assert response.status_code == 403
+        assert "bed mesh" in response.json()["detail"]["message"]
+        assert not printer.scripts
+
+
+def test_live_p1_ownership_blocks_other_process_and_releases_on_shutdown(
+    settings: Settings,
+) -> None:
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import sys\nfrom pathlib import Path\nfrom app.devices.ownership import claim_live_p1\n"
+            "with claim_live_p1(Path(sys.argv[1])):\n    pass"
+        ),
+        str(settings.homing_inhibit_file),
+    ]
+    with TestClient(create_app(settings)):
+        competing = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+        assert competing.returncode != 0
+        assert "Could not acquire live P1 ownership" in competing.stderr
+        with (
+            pytest.raises(RuntimeError, match="Could not acquire live P1 ownership"),
+            TestClient(create_app(settings)),
+        ):
+            pytest.fail("A second live backend started")
+    subsequent = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+    assert subsequent.returncode == 0, subsequent.stderr
 
 
 @pytest.mark.parametrize("fail_dispatch", [True, False])

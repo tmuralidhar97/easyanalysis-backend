@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from functools import partial
@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.automation import P1Automation
 from app.config import Settings
 from app.database import open_database
 from app.devices.controller import MachineController, SimulatedExecutor
@@ -20,9 +21,11 @@ from app.devices.homing import HomingControl, HomingInhibit, PhysicalSafetyCheck
 from app.devices.jog import JogControl
 from app.devices.moonraker import MoonrakerDevice
 from app.devices.navigation import RackNavigation
+from app.devices.ownership import claim_live_p1
 from app.devices.racks import RackPositionCalculator, RackStore
 from app.devices.status import Device, DeviceStatus, SimulatedDevice
 from app.rack_database import create_rack_store
+from app.schemas.automation import AutomationStatus, StartAutomation
 from app.schemas.homing import (
     ControlErrorResponse,
     ControlStatus,
@@ -69,6 +72,7 @@ from app.tip_transfer import TipTransfer
 _P1_RACKS = "/api/v1/devices/p1/racks"
 _TIP_ATTACHMENT = "/api/v1/devices/p1/tip-attachment"
 _OPERATION_RECOVERY = "/api/v1/devices/p1/operation-recovery"
+_AUTOMATION = "/api/v1/devices/p1/automation"
 _TIP_ERRORS: dict[int | str, dict[str, object]] = {
     code: {"model": ControlErrorResponse} for code in (403, 404, 409, 422, 503)
 }
@@ -87,6 +91,7 @@ _ERROR_STATUS = {
     ControlErrorCode.RACK_NOT_FOUND: 404,
     ControlErrorCode.RACK_STORAGE_UNAVAILABLE: 503,
     ControlErrorCode.TIP_INVENTORY_UNAVAILABLE: 503,
+    ControlErrorCode.AUTOMATION_STORAGE_UNAVAILABLE: 503,
 }
 
 
@@ -154,10 +159,11 @@ def create_app(
                     and config.manual_jog_z_speed_mm_s is not None
                 ):
                     jog_control = JogControl(
-                        live_device.jog_status,
+                        live_device.navigation_status,
                         live_device.jog,
                         config.manual_jog_xy_speed_mm_s,
                         config.manual_jog_z_speed_mm_s,
+                        safe_z=safe_z,
                     )
                 controller = MachineController(
                     live_device,
@@ -165,6 +171,7 @@ def create_app(
                     max_telemetry_age=max_telemetry_age,
                     teaching_observation=live_device.rack_teaching_status,
                     jog_control=jog_control,
+                    low_clearance_maintenance=config.p1_low_clearance_maintenance_enabled,
                     check_tip_motion=lambda: app.state.tip_transfer.require_motion_clear(),
                     check_working_tip=lambda: app.state.tip_transfer.require_confirmed_attachment(),
                     working_height_revisions=working_height_revisions,
@@ -197,7 +204,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        with open_database(config.database_url) as sessions:
+        ownership = (
+            claim_live_p1(config.homing_inhibit_file)
+            if config.device_mode == "live"
+            else nullcontext()
+        )
+        with ownership, open_database(config.database_url) as sessions:
             app.state.racks = create_rack_store(sessions, mode=config.device_mode)
             app.state.tip_inventory = TipInventory(sessions)
             async with device_lifespan(app):
@@ -214,7 +226,21 @@ def create_app(
                 )
                 transfer.recover_interrupted()
                 app.state.tip_transfer = transfer
-                yield
+                automation = P1Automation(
+                    sessions,
+                    app.state.controller,
+                    app.state.racks,
+                    rack_positions,
+                    transfer,
+                    mode=config.device_mode,
+                    return_z_offset_mm=config.p1_tip_return_z_offset_mm,
+                )
+                automation.recover_interrupted()
+                app.state.automation = automation
+                try:
+                    yield
+                finally:
+                    await automation.close()
 
     app = FastAPI(title="EasyAnalysis API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
@@ -242,7 +268,9 @@ def create_app(
             payload = "tip inventory" if "/tip-inventory/" in request.url.path else "rack"
             message = f"Invalid P1 {payload} payload at {field}. {error['msg']}."
         elif request.method == "POST":
-            if request.url.path.endswith("/move-above"):
+            if request.url.path.startswith(_AUTOMATION):
+                message = "Send a valid P1 automation request."
+            elif request.url.path.endswith("/move-above"):
                 message = (
                     "Send expected_revision and a boolean operator_confirmed for rack navigation."
                 )
@@ -444,6 +472,29 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         transfer: TipTransfer = request.app.state.tip_transfer
         return transfer.state()
+
+    @app.post(_AUTOMATION, status_code=202, responses=_TIP_ERRORS)
+    async def start_automation(body: StartAutomation, request: Request) -> AutomationStatus:
+        automation: P1Automation = request.app.state.automation
+        return await automation.start(body)
+
+    @app.get(_AUTOMATION)
+    async def automation_status(request: Request, response: Response) -> AutomationStatus | None:
+        response.headers["Cache-Control"] = "no-store"
+        automation: P1Automation = request.app.state.automation
+        return automation.status()
+
+    @app.post(f"{_AUTOMATION}/{{run_id}}/confirm", status_code=202, responses=_TIP_ERRORS)
+    async def confirm_automation(
+        run_id: UUID, body: TipTransferConfirmation, request: Request
+    ) -> AutomationStatus:
+        automation: P1Automation = request.app.state.automation
+        return automation.confirm(run_id, body)
+
+    @app.post(f"{_AUTOMATION}/{{run_id}}/stop", status_code=202, responses=_TIP_ERRORS)
+    async def stop_automation(run_id: UUID, request: Request) -> AutomationStatus:
+        automation: P1Automation = request.app.state.automation
+        return automation.stop(run_id)
 
     @app.post(f"{_P1_RACKS}/TU/positions/{{position_id}}/pick-up-tip", responses=_TIP_ERRORS)
     async def pick_up_tip(
